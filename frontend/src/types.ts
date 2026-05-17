@@ -29,9 +29,11 @@ export type AgentRunRecord = {
 
 export type LeadType = "B2B" | "B2C";
 export type CallMode = "cold" | "warm";
+export type PreferredLanguage = "unknown" | "en" | "de";
 
 export type ManualCallDetails = {
   callMode: CallMode;
+  preferredLanguage?: PreferredLanguage;
   contactName?: string;
   contactEmail?: string;
   callGoal?: string;
@@ -42,6 +44,7 @@ export type FinderLead = {
   leadId: string;
   source: "GOOGLE_PLACES" | "MOCK";
   leadType: LeadType;
+  preferredLanguage?: PreferredLanguage;
   businessName: string;
   category: string;
   address: string;
@@ -102,6 +105,7 @@ export type TwilioOutboundCallResponse = {
   to: string;
   from: string;
   callMode?: CallMode;
+  preferredLanguage?: PreferredLanguage;
   toNumberMode?: "default_test_number" | "real_manual_number" | string;
   realManualCallsEnabled?: boolean;
 };
@@ -110,6 +114,7 @@ export type CallTranscriptItem = {
   callSid: string;
   leadId?: string | null;
   businessName?: string | null;
+  preferredLanguage?: PreferredLanguage;
   source: "speechmatics" | "twilio_gather" | string;
   speaker?: "agent" | "lead" | string;
   transcript: string;
@@ -130,6 +135,7 @@ export type CallRecordingItem = {
   recordingDuration?: string | null;
   businessName?: string | null;
   leadId?: string | null;
+  preferredLanguage?: PreferredLanguage;
   createdAt: string;
   emailStatus?: string | null;
   audioUrl?: string | null;

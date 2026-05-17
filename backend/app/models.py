@@ -61,6 +61,12 @@ class LeadType(StringEnum):
     B2C = "B2C"
 
 
+class PreferredLanguage(StringEnum):
+    UNKNOWN = "unknown"
+    EN = "en"
+    DE = "de"
+
+
 class Agent1DeliveryStatus(StringEnum):
     SENT = "SENT"
     SCHEDULED = "SCHEDULED"
@@ -390,6 +396,7 @@ class FinderLead(BaseApiModel):
     leadId: str
     source: BusinessLeadSource
     leadType: LeadType = LeadType.B2B
+    preferredLanguage: PreferredLanguage = PreferredLanguage.UNKNOWN
     businessName: str
     category: str
     address: str

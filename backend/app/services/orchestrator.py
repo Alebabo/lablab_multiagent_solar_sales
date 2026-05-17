@@ -93,7 +93,7 @@ class OrchestratorService:
         self._set_agent(
             AgentId.ORCHESTRATOR,
             AgentStatus.RUNNING,
-            f"Workflow für {request.city} gestartet",
+            f"Workflow for {request.city} started",
         )
         finder = await self.finder_service.run(
             BusinessSearchRequest(city=request.city),
@@ -121,7 +121,7 @@ class OrchestratorService:
         self._set_agent(
             AgentId.AGENT2,
             AgentStatus.DONE,
-            "Agent 2 wurde im Finder-Workflow für Kandidaten ausgeführt",
+            "Agent 2 ran for candidates in the finder workflow",
             run.runId,
         )
         self._set_agent(
@@ -155,7 +155,7 @@ class OrchestratorService:
         return run
 
     async def _run_agent2(self, address: str) -> AgentRunRecord:
-        self._set_agent(AgentId.AGENT2, AgentStatus.RUNNING, "Solar-Potenzial wird geprüft")
+        self._set_agent(AgentId.AGENT2, AgentStatus.RUNNING, "Solar potential is being checked")
         decision = await self.evaluation_service.evaluate(AddressEvaluationRequest(address=address))
         status = AgentStatus.DONE if decision.decision.value != "REJECT" else AgentStatus.WARNING
         run = self._record_run(
@@ -181,7 +181,7 @@ class OrchestratorService:
         return run
 
     async def _run_agent1(self, lead: dict[str, Any]) -> AgentRunRecord:
-        self._set_agent(AgentId.AGENT1, AgentStatus.RUNNING, "Webhook für Call/Video/E-Mail wird gesendet")
+        self._set_agent(AgentId.AGENT1, AgentStatus.RUNNING, "Webhook for call/video/email is being sent")
         payload = Agent1RunRequest(**lead) if lead else Agent1RunRequest()
         delivery = await self.agent1_service.send_lead(
             payload=payload.model_dump(mode="json"),
@@ -239,20 +239,20 @@ class OrchestratorService:
         conversion = f"{round((qualified / discovered) * 100)}%" if discovered else "0%"
         closing_rate = f"{round((sent / discovered) * 100)}%" if discovered else "0%"
         return [
-            DashboardKpi(label="Gefundene Leads", value=str(discovered), detail="Finder-Agent"),
-            DashboardKpi(label="Qualifiziert", value=str(qualified), detail=conversion),
-            DashboardKpi(label="Scheduled Calls", value=str(sent), detail="Agent 1 Termine"),
+            DashboardKpi(label="Discovered Leads", value=str(discovered), detail="Finder Agent"),
+            DashboardKpi(label="Qualified", value=str(qualified), detail=conversion),
+            DashboardKpi(label="Scheduled Calls", value=str(sent), detail="Agent 1 appointments"),
             DashboardKpi(label="Closing Rate", value=closing_rate, detail="Agent 1 / Leads"),
         ]
 
     def _warnings(self) -> list[str]:
         warnings: list[str] = []
         if self.settings.use_mock_geocoding:
-            warnings.append("Geocoding läuft im Mock-Modus")
+            warnings.append("Geocoding is running in mock mode")
         if self.settings.use_mock_solar:
-            warnings.append("Solar API läuft im Mock-Modus")
+            warnings.append("Solar API is running in mock mode")
         if self.settings.use_mock_places:
-            warnings.append("Places läuft im Mock-Modus")
+            warnings.append("Places is running in mock mode")
         return warnings
 
 
@@ -260,8 +260,8 @@ def _default_agents() -> dict[AgentId, AgentInfo]:
     return {
         AgentId.ORCHESTRATOR: AgentInfo(
             id=AgentId.ORCHESTRATOR,
-            name="Orchestrator-Agent",
-            role="Sprachgebundene Workflow-Steuerung",
+            name="Orchestrator Agent",
+            role="Voice-driven workflow control",
             connection="Dashboard/API",
             status=AgentStatus.READY,
         ),
@@ -274,22 +274,22 @@ def _default_agents() -> dict[AgentId, AgentInfo]:
         ),
         AgentId.AGENT2: AgentInfo(
             id=AgentId.AGENT2,
-            name="Agent 2 Solar-Expert",
-            role="Google APIs, Angebote und Recherche",
+            name="Agent 2 Solar Expert",
+            role="Google APIs, offers, and research",
             connection="Geocoding/Solar/Maps",
             status=AgentStatus.READY,
         ),
         AgentId.AGENT1_1: AgentInfo(
             id=AgentId.AGENT1_1,
             name="Agent 1.1 Lead-Normalizer",
-            role="Website-Leads normalisieren",
+            role="Normalize website leads",
             connection="Flexible JSON API",
             status=AgentStatus.READY,
         ),
         AgentId.FINDER: AgentInfo(
             id=AgentId.FINDER,
-            name="Finder-Agent",
-            role="B2B-Leads finden",
+            name="Finder Agent",
+            role="Find B2B leads",
             connection="Google Places",
             status=AgentStatus.READY,
         ),

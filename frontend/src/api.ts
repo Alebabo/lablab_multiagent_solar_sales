@@ -148,6 +148,7 @@ export async function runTwilioDefaultCall(
       contactEmail: details?.contactEmail,
       callGoal: details?.callGoal,
       callNotes: details?.callNotes,
+      preferredLanguage: details?.preferredLanguage === "unknown" ? undefined : details?.preferredLanguage,
     } : { callMode }),
   });
 }

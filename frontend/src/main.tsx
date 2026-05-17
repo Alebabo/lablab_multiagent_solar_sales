@@ -27,6 +27,7 @@ import type {
   LeadType,
   ManualCallDetails,
   ManagerTaskPlanItem,
+  PreferredLanguage,
   SwarmAgentId,
   WorkflowResponse
 } from "./types";
@@ -82,9 +83,9 @@ const agent1TestPhoneNumber = "+491631501562";
 
 const fallbackSummary: DashboardSummary = {
   kpis: [
-    { label: "Gefundene Leads", value: "0", detail: "Finder-Agent" },
-    { label: "Qualifiziert", value: "0", detail: "0%" },
-    { label: "Scheduled Calls", value: "0", detail: "Agent 1 Termine" },
+    { label: "Discovered Leads", value: "0", detail: "Finder Agent" },
+    { label: "Qualified", value: "0", detail: "0%" },
+    { label: "Scheduled Calls", value: "0", detail: "Agent 1 appointments" },
     { label: "Closing Rate", value: "0%", detail: "Agent 1 / Leads" }
   ],
   agents: [],
@@ -112,7 +113,10 @@ function App() {
 function DashboardPage() {
   const [summary, setSummary] = useState<DashboardSummary>(fallbackSummary);
   const [error, setError] = useState<string | null>(null);
-  const [leadFilter, setLeadFilter] = useState<"ALL" | LeadType>("ALL");
+  const [leadFilter, setLeadFilter] = useState<"ALL" | LeadType>(() => {
+    const requested = new URLSearchParams(window.location.search).get("leadType");
+    return requested === "B2B" || requested === "B2C" ? requested : "ALL";
+  });
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(
     () => new URLSearchParams(window.location.search).get("leadId")
   );
@@ -197,8 +201,9 @@ function DashboardPage() {
       source: "MOCK",
       leadType: manualLeadForm.leadType,
       businessName,
-      category: manualLeadForm.category.trim() || "Manuell",
-      address: manualLeadForm.address.trim() || "Adresse offen",
+      preferredLanguage: "unknown",
+      category: manualLeadForm.category.trim() || "Manual",
+      address: manualLeadForm.address.trim() || "Address pending",
       phone: manualLeadForm.phone.trim() || null,
       website: manualLeadForm.website.trim() || null,
       googleMapsUrl: null,
@@ -219,7 +224,7 @@ function DashboardPage() {
         confidence: 0.5
       },
       qualified: true,
-      qualificationReason: "Manuell im Dashboard hinzugefügt.",
+      qualificationReason: "Added manually in the dashboard.",
       sentToAgent1: false,
       agent1Status: "SCHEDULED",
       agent1Warning: null
@@ -235,7 +240,7 @@ function DashboardPage() {
   async function handleStartLead(lead: FinderLead, callDetails: ManualCallDetails) {
     if (startingLeadIds.has(lead.leadId)) return;
     if (lead.source === "MOCK" && !lead.phone?.trim()) {
-      setError("Manuell eingetragene Leads brauchen eine Telefonnummer fuer den Testcall.");
+      setError("Manual leads need a phone number for the test call.");
       return;
     }
     setStartingLeadIds((current) => new Set(current).add(lead.leadId));
@@ -244,9 +249,9 @@ function DashboardPage() {
     try {
       const response = await runTwilioDefaultCall(lead, callDetails.callMode, callDetails);
       setSelectedLeadId(lead.leadId);
-      setLeadNotice(`${lead.businessName}: ${callDetails.callMode === "warm" ? "Warm Call" : "Cold Call"} an ${response.to} gestartet (${response.status}).`);
+      setLeadNotice(`${lead.businessName}: ${callDetails.callMode === "warm" ? "Warm call" : "Cold call"} started to ${response.to} (${response.status}).`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Lead konnte nicht gestartet werden");
+      setError(err instanceof Error ? err.message : "Lead could not be started");
     } finally {
       setStartingLeadIds((current) => {
         const next = new Set(current);
@@ -267,8 +272,8 @@ function DashboardPage() {
           <button
             className="icon-button"
             onClick={() => window.location.assign("/voice")}
-            title="Zur Sprachregistrierung"
-            aria-label="Zur Sprachregistrierung"
+            title="Go to voice control"
+            aria-label="Go to voice control"
           >
             <ArrowRight size={20} />
           </button>
@@ -300,22 +305,22 @@ function DashboardPage() {
           <div className="section-head">
             <h2>Leads</h2>
             <div className="lead-head-actions">
-              <div className="filter-tabs" aria-label="Leads filtern">
+              <div className="filter-tabs" aria-label="Filter leads">
                 {(["ALL", "B2B", "B2C"] as const).map((filter) => (
                   <button
                     className={leadFilter === filter ? "active" : ""}
                     key={filter}
                     onClick={() => setLeadFilter(filter)}
                   >
-                    {filter === "ALL" ? "Alle" : filter}
+                    {filter === "ALL" ? "All" : filter}
                   </button>
                 ))}
               </div>
               <button
                 className="icon-button"
                 onClick={() => setShowManualLeadForm((open) => !open)}
-                title="Lead hinzufügen"
-                aria-label="Lead hinzufügen"
+                title="Add lead"
+                aria-label="Add lead"
               >
                 <Plus size={18} />
               </button>
@@ -324,16 +329,16 @@ function DashboardPage() {
           {showManualLeadForm ? (
             <form className="manual-lead-form" onSubmit={handleAddManualLead}>
               <label>
-                Firma
+                Company
                 <input
                   value={manualLeadForm.businessName}
                   onChange={(event) => updateManualLeadField("businessName", event.target.value)}
-                  placeholder="z. B. Autohaus Schneider"
+                  placeholder="e.g. Autohaus Schneider"
                   required
                 />
               </label>
               <label>
-                Typ
+                Type
                 <select
                   value={manualLeadForm.leadType}
                   onChange={(event) => updateManualLeadField("leadType", event.target.value as LeadType)}
@@ -343,7 +348,7 @@ function DashboardPage() {
                 </select>
               </label>
               <label>
-                Kategorie
+                Category
                 <input
                   value={manualLeadForm.category}
                   onChange={(event) => updateManualLeadField("category", event.target.value)}
@@ -351,15 +356,15 @@ function DashboardPage() {
                 />
               </label>
               <label>
-                Adresse
+                Address
                 <input
                   value={manualLeadForm.address}
                   onChange={(event) => updateManualLeadField("address", event.target.value)}
-                  placeholder="Straße, Stadt"
+                  placeholder="Street, city"
                 />
               </label>
               <label>
-                Telefon
+                Phone
                 <input
                   value={manualLeadForm.phone}
                   onChange={(event) => updateManualLeadField("phone", event.target.value)}
@@ -385,10 +390,10 @@ function DashboardPage() {
               </label>
               <div className="manual-lead-actions">
                 <button type="button" className="secondary-action" onClick={() => setShowManualLeadForm(false)}>
-                  Abbrechen
+                  Cancel
                 </button>
                 <button type="submit" className="primary-action">
-                  Hinzufügen
+                  Add
                 </button>
               </div>
             </form>
@@ -412,7 +417,7 @@ function DashboardPage() {
               ))
             ) : (
               <div className="empty-state">
-                Noch keine Leads. Starte den Finder oder den Voice Workflow.
+                No leads yet. Start the finder or voice workflow.
               </div>
             )}
           </div>
@@ -446,6 +451,7 @@ function LeadDetail({
   const [callMode, setCallMode] = useState<CallMode>("cold");
   const [showCallPrep, setShowCallPrep] = useState(false);
   const [callPrep, setCallPrep] = useState({
+    preferredLanguage: "unknown" as PreferredLanguage,
     contactName: "",
     contactEmail: "",
     callGoal: "Confirm solar interest and collect the best email for the estimate.",
@@ -455,22 +461,22 @@ function LeadDetail({
   if (!lead) {
     return (
       <aside className="lead-detail-panel">
-        <div className="lead-image-placeholder">Kein Lead ausgewählt</div>
+        <div className="lead-image-placeholder">No lead selected</div>
       </aside>
     );
   }
 
   const imageUrl = lead.roofImageUrl;
   const callTarget = callTargetLabel(lead);
-  const requestedManualTarget = lead.source === "MOCK" ? (lead.phone || "Telefon fehlt") : null;
+  const requestedManualTarget = lead.source === "MOCK" ? (lead.phone || "Phone missing") : null;
   const missingManualPhone = lead.source === "MOCK" && !lead.phone?.trim();
   return (
     <aside className="lead-detail-panel">
       <div className="lead-detail-image">
         {imageUrl ? (
-          <img src={imageUrl} alt={`${lead.businessName} Dachbild`} />
+          <img src={imageUrl} alt={`${lead.businessName} roof image`} />
         ) : (
-          <div className="lead-image-placeholder">Kein Dachbild der Adresse verfügbar</div>
+          <div className="lead-image-placeholder">No roof image available for this address</div>
         )}
       </div>
       <div className="lead-detail-copy">
@@ -483,12 +489,13 @@ function LeadDetail({
         </div>
         <p>{lead.address}</p>
         <div className="lead-detail-grid">
-          <span>Kategorie<strong>{lead.category}</strong></span>
-          <span>Bewertung<strong>{lead.rating ? lead.rating.toFixed(1) : "n/a"}</strong></span>
+          <span>Category<strong>{lead.category}</strong></span>
+          <span>Rating<strong>{lead.rating ? lead.rating.toFixed(1) : "n/a"}</strong></span>
           <span>Solar<strong>{lead.solar.estimatedKwPeak.toFixed(1)} kWp</strong></span>
           <span>Panels<strong>{lead.solar.panelCount}</strong></span>
-          <span>Ertrag<strong>{lead.solar.yearlyEnergyKwh.toLocaleString("de-DE")} kWh</strong></span>
+          <span>Yield<strong>{lead.solar.yearlyEnergyKwh.toLocaleString("en-US")} kWh</strong></span>
           <span>Profit<strong>{Math.round(lead.solar.profitabilityScore * 100)}%</strong></span>
+          <span>Preferred language<strong>{preferredLanguageLabel(lead.preferredLanguage)}</strong></span>
         </div>
         <div className="lead-links">
           {lead.website ? <a href={lead.website} target="_blank" rel="noreferrer">Website</a> : null}
@@ -498,7 +505,7 @@ function LeadDetail({
         <div className="lead-detail-actions">
           <button className="primary-action" disabled={starting} onClick={() => setShowCallPrep((open) => !open)} type="button">
             <Play size={16} />
-            {starting ? "Startet..." : "Lead manuell starten"}
+            {starting ? "Starting..." : "Start lead manually"}
           </button>
           <span>Agent 1 Status: {lead.agent1Status}</span>
         </div>
@@ -509,6 +516,7 @@ function LeadDetail({
               event.preventDefault();
               onStartLead(lead, {
                 callMode,
+                preferredLanguage: callPrep.preferredLanguage,
                 contactName: callPrep.contactName.trim() || undefined,
                 contactEmail: callPrep.contactEmail.trim() || undefined,
                 callGoal: callPrep.callGoal.trim() || undefined,
@@ -517,8 +525,8 @@ function LeadDetail({
             }}
           >
             <div className="call-prep-head">
-              <strong>Call vorbereiten</strong>
-              <div className="call-mode-toggle" aria-label="Call-Typ waehlen">
+              <strong>Prepare call</strong>
+              <div className="call-mode-toggle" aria-label="Choose call type">
                 <button
                   className={callMode === "cold" ? "active" : ""}
                   onClick={() => setCallMode("cold")}
@@ -537,7 +545,7 @@ function LeadDetail({
             </div>
             <div className="call-prep-grid">
               <label>
-                Ansprechpartner
+                Contact person
                 <input
                   value={callPrep.contactName}
                   onChange={(event) => setCallPrep((current) => ({ ...current, contactName: event.target.value }))}
@@ -549,42 +557,53 @@ function LeadDetail({
                 <input
                   value={callPrep.contactEmail}
                   onChange={(event) => setCallPrep((current) => ({ ...current, contactEmail: event.target.value }))}
-                  placeholder="falls bekannt"
+                  placeholder="if known"
                 />
               </label>
             </div>
             <label>
-              Gespraechsziel
+              Call goal
               <input
                 value={callPrep.callGoal}
                 onChange={(event) => setCallPrep((current) => ({ ...current, callGoal: event.target.value }))}
               />
             </label>
             <label>
-              Notiz fuer den Agenten
+              Note for the agent
               <textarea
                 value={callPrep.callNotes}
                 onChange={(event) => setCallPrep((current) => ({ ...current, callNotes: event.target.value }))}
-                placeholder="z. B. Website checken, nicht zu lang sprechen"
+                placeholder="e.g. check website, keep it brief"
               />
+            </label>
+            <label>
+              Preferred language
+              <select
+                value={callPrep.preferredLanguage}
+                onChange={(event) => setCallPrep((current) => ({ ...current, preferredLanguage: event.target.value as PreferredLanguage }))}
+              >
+                <option value="unknown">Not set</option>
+                <option value="en">English</option>
+                <option value="de">German</option>
+              </select>
             </label>
             <div className="call-prep-summary">
               <span>Business: {lead.businessName}</span>
               <span>Website: solarpingu.com</span>
-              <span>Zielnummer: {callTarget}</span>
-              <span>Modus: {lead.source === "MOCK" ? "Manuelle Leadnummer wird angerufen." : "Kostenmodus aktiv, nutzt Default-Testnummer."}</span>
-              {requestedManualTarget ? <span>Manuelle Nummer gespeichert: {requestedManualTarget}</span> : null}
+              <span>Target number: {callTarget}</span>
+              <span>Mode: {lead.source === "MOCK" ? "Manual lead number will be called." : "Cost-control mode uses the default test number."}</span>
+              {requestedManualTarget ? <span>Saved manual number: {requestedManualTarget}</span> : null}
             </div>
             <div className="manual-lead-actions">
               <button type="button" className="secondary-action" onClick={() => setShowCallPrep(false)}>
-                Abbrechen
+                Cancel
               </button>
               <button type="submit" className="primary-action" disabled={starting || missingManualPhone}>
-                {starting ? "Startet..." : `${callMode === "warm" ? "Warm" : "Cold"} Call jetzt starten`}
+                {starting ? "Starting..." : `Start ${callMode === "warm" ? "warm" : "cold"} call now`}
               </button>
             </div>
             {missingManualPhone ? (
-              <p className="call-prep-warning">Bitte zuerst eine Telefonnummer im manuellen Lead eintragen.</p>
+              <p className="call-prep-warning">Add a phone number to the manual lead first.</p>
             ) : null}
           </form>
         ) : null}
@@ -603,7 +622,7 @@ function LeadDetail({
           {transcripts.length ? (
             <textarea className="lead-transcript-textarea" readOnly value={formatTranscriptText(transcripts)} />
           ) : (
-            <p className="lead-transcript-empty">Noch kein Call-Transkript fuer diesen Lead.</p>
+            <p className="lead-transcript-empty">No call transcript for this lead yet.</p>
           )}
         </div>
         <div className="lead-recording-box">
@@ -618,19 +637,19 @@ function LeadDetail({
                   <div>
                     <strong>{recording.recordingStatus}</strong>
                     <small>
-                      {recording.recordingDuration ? `${recording.recordingDuration}s` : "duration open"} · {new Date(recording.createdAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}
+                      {recording.recordingDuration ? `${recording.recordingDuration}s` : "duration open"} - {new Date(recording.createdAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}
                     </small>
                   </div>
                   {recording.audioUrl ? (
                     <audio controls preload="none" src={recording.audioUrl} />
                   ) : (
-                    <p>Aufnahme wird noch verarbeitet.</p>
+                    <p>Recording is still processing.</p>
                   )}
                 </article>
               ))}
             </div>
           ) : (
-            <p className="lead-transcript-empty">Noch keine Aufnahme fuer diesen Lead.</p>
+            <p className="lead-transcript-empty">No recording for this lead yet.</p>
           )}
         </div>
       </div>
@@ -640,10 +659,16 @@ function LeadDetail({
 
 function formatTranscriptText(items: CallTranscriptItem[]) {
   return items.map((item) => {
-    const time = new Date(item.createdAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+    const time = new Date(item.createdAt).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
     const suffix = item.isPartial ? " ..." : "";
     return `[${time}] ${transcriptLabel(item)}: ${item.transcript}${suffix}`;
   }).join("\n");
+}
+
+function preferredLanguageLabel(language?: PreferredLanguage | null) {
+  if (language === "en") return "English";
+  if (language === "de") return "German";
+  return "Not set";
 }
 
 function transcriptLabel(item: CallTranscriptItem) {
@@ -656,8 +681,8 @@ function transcriptLabel(item: CallTranscriptItem) {
 function VoicePage() {
   const [summary, setSummary] = useState<DashboardSummary>(fallbackSummary);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>("idle");
-  const [command, setCommand] = useState("Starte den Solar Lead Workflow in Frankfurt");
-  const [transcript, setTranscript] = useState("Voice channel ready. Task Manager wartet auf einen Command.");
+  const [command, setCommand] = useState("Start the solar lead workflow in Frankfurt");
+  const [transcript, setTranscript] = useState("Voice channel ready. Task Manager is waiting for a command.");
   const [selectedAgent, setSelectedAgent] = useState<SwarmAgent["id"]>("orchestrator");
   const [activeAgentIds, setActiveAgentIds] = useState<SwarmAgent["id"][]>([]);
   const [completedAgentIds, setCompletedAgentIds] = useState<SwarmAgent["id"][]>([]);
@@ -668,7 +693,7 @@ function VoicePage() {
     {
       id: "welcome",
       role: "manager",
-      text: "Bereit. Frag nach Leads oder starte einen Workflow."
+      text: "Ready. Ask about leads or start a workflow."
     }
   ]);
   const [error, setError] = useState<string | null>(null);
@@ -701,8 +726,8 @@ function VoicePage() {
           setManagerTasks([]);
           setTranscript(
             dashboard.leads.length
-              ? `Standby aktiv. ${dashboard.leads.length} Leads beobachtet, keine neuen offenen Leads.`
-              : "Standby aktiv. Manager wartet auf eingehende Leads."
+              ? `Standby active. Watching ${dashboard.leads.length} leads, no new open leads.`
+              : "Standby active. Manager is waiting for incoming leads."
           );
         }
       } catch (err) {
@@ -761,10 +786,10 @@ function VoicePage() {
   ) {
     if (callPipelineLeadIds.has(lead.leadId)) return;
     if (lead.source === "MOCK" && !lead.phone?.trim()) {
-      setError("Manuelle Leads brauchen eine Telefonnummer, damit der Voice-Call gestartet werden kann.");
+      setError("Manual leads need a phone number before the voice call can start.");
       pushChat({
         role: "manager",
-        text: `${lead.businessName} hat keine Telefonnummer. Bitte im manuellen Lead eine Nummer eintragen.`
+        text: `${lead.businessName} has no phone number. Add a number to the manual lead.`
       });
       return;
     }
@@ -773,29 +798,29 @@ function VoicePage() {
     activateAgent("ghosting");
     const modeLabel = callMode === "warm" ? "Warm Call" : "Cold Call";
     const targetLabel = callTargetLabel(lead);
-    setTranscript(`Call Agent startet ${modeLabel} fuer ${lead.businessName}; Zielnummer ${targetLabel}.`);
+    setTranscript(`Call Agent is starting a ${modeLabel} for ${lead.businessName}; target number ${targetLabel}.`);
     pushChat({
       role: "manager",
-      text: `Call Agent startet ${modeLabel} fuer ${lead.businessName}. Zielnummer: ${targetLabel}.`,
-      links: [{ label: "Lead oeffnen", href: `/?leadId=${lead.leadId}#leads` }]
+      text: `Call Agent is starting a ${modeLabel} for ${lead.businessName}. Target number: ${targetLabel}.`,
+      links: [{ label: "Open lead", href: `/?leadId=${lead.leadId}#leads` }]
     });
     try {
       const response = await runTwilioDefaultCall(lead, callMode, details);
       completeAgent("ghosting");
       setCompletedAgentIds([]);
-      setTranscript(`Twilio Call gestartet: ${response.status} (${response.callSid}).`);
+      setTranscript(`Twilio call started: ${response.status} (${response.callSid || "pending SID"}).`);
       pushChat({
         role: "manager",
-        text: `${lead.businessName} ist als Kontext gewaehlt. Twilio ruft jetzt per ${modeLabel} die Nummer ${response.to} von ${response.from} an.`,
-        links: [{ label: "Lead oeffnen", href: `/?leadId=${lead.leadId}#leads` }]
+        text: `${lead.businessName} is selected as context. Twilio is now calling ${response.to} from ${response.from} via ${modeLabel}.`,
+        links: [{ label: "Open lead", href: `/?leadId=${lead.leadId}#leads` }]
       });
     } catch (err) {
       setActiveAgentIds([]);
       setCompletedAgentIds([]);
-      setError(err instanceof Error ? err.message : "Call Pipeline konnte nicht gestartet werden");
+      setError(err instanceof Error ? err.message : "Call pipeline could not be started");
       pushChat({
         role: "manager",
-        text: err instanceof Error ? `Call Pipeline Fehler: ${err.message}` : "Call Pipeline Fehler."
+        text: err instanceof Error ? `Call pipeline error: ${err.message}` : "Call pipeline error."
       });
     } finally {
       setCallPipelineLeadIds((current) => {
@@ -815,8 +840,8 @@ function VoicePage() {
     setCompletedAgentIds([]);
     pushChat({
       role: "manager",
-      text: `Standby hat Lead ${lead.businessName} übernommen und arbeitet ihn ab.`,
-      links: [{ label: "Lead öffnen", href: `/?leadId=${lead.leadId}#leads` }]
+      text: `Standby picked up ${lead.businessName} and is processing the lead.`,
+      links: [{ label: "Open lead", href: `/?leadId=${lead.leadId}#leads` }]
     });
 
     for (const [index, task] of tasks.entries()) {
@@ -846,10 +871,10 @@ function VoicePage() {
     pushChat({
       role: "manager",
       text: agent1Response
-        ? `${lead.businessName} wurde im Standby abgearbeitet. Agent 1 wurde gestartet; der Testmodus routet den Call auf ${agent1TestPhoneNumber}.`
-        : `${lead.businessName} wurde im Standby abgearbeitet: ${lead.qualified ? "qualifiziert" : "nicht qualifiziert"}, ${lead.solar.estimatedKwPeak.toFixed(1)} kWp Potenzial.`,
+        ? `${lead.businessName} was processed in standby. Agent 1 was started; test mode routes the call to ${agent1TestPhoneNumber}.`
+        : `${lead.businessName} was processed in standby: ${lead.qualified ? "qualified" : "not qualified"}, ${lead.solar.estimatedKwPeak.toFixed(1)} kWp potential.`,
       links: [
-        { label: "Lead öffnen", href: `/?leadId=${lead.leadId}#leads` },
+        { label: "Open lead", href: `/?leadId=${lead.leadId}#leads` },
         { label: "Dashboard", href: "/#leads" }
       ]
     });
@@ -864,9 +889,9 @@ function VoicePage() {
       setActiveAgentIds([]);
       setCompletedAgentIds([]);
       setSelectedAgent("orchestrator");
-      setTranscript("Standby beendet. Agenten sind wieder im Idle-Modus.");
+      setTranscript("Standby stopped. Agents are back in idle mode.");
       setManagerTasks([]);
-      pushChat({ role: "manager", text: "Standby beendet. Ich reagiere nicht mehr automatisch auf Leads." });
+      pushChat({ role: "manager", text: "Standby stopped. I will no longer react to leads automatically." });
       return;
     }
 
@@ -877,9 +902,9 @@ function VoicePage() {
     setActiveAgentIds([]);
     setCompletedAgentIds([]);
     setSelectedAgent("orchestrator");
-    setTranscript("Standby aktiv. Manager beobachtet eingehende und vorhandene Leads.");
+    setTranscript("Standby active. Manager is watching incoming and existing leads.");
     setManagerTasks([]);
-    pushChat({ role: "manager", text: "Standby aktiv. Ich arbeite vorhandene Leads ab und beobachte neue Eingänge." });
+    pushChat({ role: "manager", text: "Standby active. I am processing existing leads and watching for new ones." });
   }
 
   async function handleRunCommand(commandOverride?: string) {
@@ -902,7 +927,7 @@ function VoicePage() {
         setManagerTasks(buildVoiceLeadCallTasks(leadCallRequest));
         updateManagerTask(0, "running");
         activateAgent("orchestrator");
-        setTranscript(`${leadCallRequest.lead.businessName} fuer Voice Call ausgewaehlt.`);
+        setTranscript(`${leadCallRequest.lead.businessName} selected for voice call.`);
         await delay(180);
         completeAgent("orchestrator");
         updateManagerTask(0, "done");
@@ -910,8 +935,8 @@ function VoicePage() {
         if (!leadCallRequest.leadMatchedByName) {
           pushChat({
             role: "manager",
-            text: `Ich habe keinen Lead-Namen im Command gefunden und nehme den naechsten verfuegbaren Lead: ${leadCallRequest.lead.businessName}.`,
-            links: [{ label: "Lead oeffnen", href: `/?leadId=${leadCallRequest.lead.leadId}#leads` }]
+            text: `I did not find a lead name in the command, so I am using the next available lead: ${leadCallRequest.lead.businessName}.`,
+            links: [{ label: "Open lead", href: `/?leadId=${leadCallRequest.lead.leadId}#leads` }]
           });
         }
         await handleCallPipelineStart(leadCallRequest.lead, leadCallRequest.callMode, leadCallRequest.details);
@@ -936,14 +961,14 @@ function VoicePage() {
         const nextLead = nextCallableLead(summary.leads, callPipelineLeadIds);
         if (!nextLead) {
           activateAgent("ghosting");
-          setTranscript(`Kein Dashboard-Lead gefunden. Ich starte trotzdem den Twilio-Default-Call an ${agent1TestPhoneNumber}.`);
+          setTranscript(`No dashboard lead found. I am still starting the Twilio default call to ${agent1TestPhoneNumber}.`);
           const defaultCall = await runTwilioDefaultCall();
           completeAgent("ghosting");
           setVoiceMode(standbyEnabled ? "standby" : "idle");
           setManagerTasks([]);
           pushChat({
             role: "manager",
-            text: `Kein Dashboard-Lead gefunden. Twilio ruft die Default-Nummer ${defaultCall.to} von ${defaultCall.from} an. Status: ${defaultCall.status}.`
+            text: `No dashboard lead found. Twilio is calling the default number ${defaultCall.to} from ${defaultCall.from}. Status: ${defaultCall.status}.`
           });
           return;
         }
@@ -1003,9 +1028,9 @@ function VoicePage() {
         const noun = response.finder.discoveredCount === 1 ? "Lead" : "Leads";
         pushChat({
           role: "manager",
-          text: `In ${city} habe ich ${response.finder.discoveredCount} ${noun} gefunden. Davon sind ${response.finder.qualifiedCount} qualifiziert.`,
+          text: `In ${city}, I found ${response.finder.discoveredCount} ${noun}. ${response.finder.qualifiedCount} are qualified.`,
           links: [
-            { label: firstLead ? "Ersten Lead öffnen" : "Leads öffnen", href: leadLink },
+            { label: firstLead ? "Open first lead" : "Open leads", href: leadLink },
             { label: "Dashboard", href: "/#leads" }
           ]
         });
@@ -1014,10 +1039,10 @@ function VoicePage() {
         const firstLead = response.finder.leads?.[0];
         pushChat({
           role: "manager",
-          text: `Workflow abgeschlossen: ${response.finder.discoveredCount} Leads gefunden, ${response.finder.qualifiedCount} qualifiziert und ${response.finder.sentToAgent1Count} an Agent 1 vorbereitet.`,
+          text: `Workflow complete: ${response.finder.discoveredCount} leads found, ${response.finder.qualifiedCount} qualified, and ${response.finder.sentToAgent1Count} prepared for Agent 1.`,
           links: [
-            { label: firstLead ? "Gefundenen Lead öffnen" : "Leads im Dashboard", href: firstLead ? `/?leadId=${firstLead.leadId}#leads` : "/#leads" },
-            { label: "Dashboard öffnen", href: "/" }
+            { label: firstLead ? "Open discovered lead" : "Leads in dashboard", href: firstLead ? `/?leadId=${firstLead.leadId}#leads` : "/#leads" },
+            { label: "Open dashboard", href: "/" }
           ]
         });
         setTranscript(response.run.message);
@@ -1038,7 +1063,7 @@ function VoicePage() {
         role: "manager",
         text: err instanceof Error ? `Fehler: ${err.message}` : "Fehler: Workflow fehlgeschlagen."
       });
-      setTranscript("Task Manager konnte den Workflow nicht abschließen.");
+      setTranscript("Task Manager could not complete the workflow.");
     }
   }
 
@@ -1047,13 +1072,13 @@ function VoicePage() {
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
       setVoiceMode("error");
-      setError("Spracheingabe wird in diesem Browser nicht unterstützt.");
-      setTranscript("Fallback aktiv: Command eintippen und Run Command drücken.");
+      setError("Speech input is not supported in this browser.");
+      setTranscript("Fallback active: type a command and press Run Command.");
       return;
     }
 
     const recognition = new SpeechRecognition();
-    recognition.lang = "de-DE";
+    recognition.lang = "en-US";
     recognition.interimResults = false;
     recognition.maxAlternatives = 1;
     let spokenCommand = "";
@@ -1063,7 +1088,7 @@ function VoicePage() {
       const spokenText = String(event.results?.[0]?.[0]?.transcript || "").trim();
       spokenCommand = spokenText;
       setVoiceMode("transcribing");
-      setTranscript(spokenText || "Kein Sprachtext erkannt.");
+      setTranscript(spokenText || "No speech text recognized.");
       if (spokenText) {
         setCommand(spokenText);
       }
@@ -1089,7 +1114,7 @@ function VoicePage() {
           <button
             className={standbyEnabled ? "standby-toggle active" : "standby-toggle"}
             onClick={handleStandbyToggle}
-            title={standbyEnabled ? "Agenten stoppen" : "Agenten starten"}
+            title={standbyEnabled ? "Stop agents" : "Start agents"}
             type="button"
           >
             {standbyEnabled ? <Square size={16} /> : <Play size={16} />}
@@ -1165,7 +1190,7 @@ function VoicePage() {
                   event.stopPropagation();
                 }}
                 rel="noreferrer"
-                title={`${agent.name} Logs öffnen`}
+                title={`Open ${agent.name} logs`}
                 target="_blank"
               >
                 {agent.status}
@@ -1210,7 +1235,7 @@ function VoicePage() {
                         <button
                           disabled={callPipelineLeadIds.has(lead.leadId)}
                           onClick={() => void handleCallPipelineStart(lead)}
-                          title="Call Pipeline starten"
+                          title="Start call pipeline"
                           type="button"
                         >
                           <Play size={13} />
@@ -1218,7 +1243,7 @@ function VoicePage() {
                       </article>
                     ))
                   ) : (
-                    <p className="call-pipeline-empty">Keine Leads im Dashboard.</p>
+                    <p className="call-pipeline-empty">No leads in the dashboard.</p>
                   )}
                 </div>
               </div>
@@ -1343,7 +1368,7 @@ function AgentLogPage() {
 
 function normalizeDashboard(dashboard: DashboardSummary): DashboardSummary {
   const kpis = dashboard.kpis ?? fallbackSummary.kpis;
-  const discovered = Number(kpis.find((kpi) => kpi.label === "Gefundene Leads")?.value ?? 0);
+  const discovered = Number(kpis.find((kpi) => kpi.label === "Discovered Leads" || kpi.label === "Gefundene Leads")?.value ?? 0);
   const scheduled = Number(
     kpis.find((kpi) => kpi.label === "Scheduled Calls" || kpi.label === "An Agent 1")?.value ?? 0
   );
@@ -1351,7 +1376,11 @@ function normalizeDashboard(dashboard: DashboardSummary): DashboardSummary {
   const closingRate = backendClosingRate ?? (discovered ? `${Math.round((scheduled / discovered) * 100)}%` : "0%");
   const normalizedKpis = kpis.map((kpi) => (
     kpi.label === "An Agent 1"
-      ? { label: "Scheduled Calls", value: kpi.value, detail: "Agent 1 Termine" }
+      ? { label: "Scheduled Calls", value: kpi.value, detail: "Agent 1 appointments" }
+    : kpi.label === "Gefundene Leads"
+      ? { label: "Discovered Leads", value: kpi.value, detail: "Finder Agent" }
+    : kpi.label === "Qualifiziert"
+      ? { label: "Qualified", value: kpi.value, detail: kpi.detail }
     : kpi.label.includes("Solar-Potenzial")
       ? { label: "Closing Rate", value: closingRate, detail: "Agent 1 / Leads" }
       : kpi
@@ -1371,15 +1400,15 @@ function normalizeDashboard(dashboard: DashboardSummary): DashboardSummary {
 function withManualLead(summary: DashboardSummary, lead: FinderLead): DashboardSummary {
   const leads = [lead, ...summary.leads];
   const kpis = summary.kpis.map((kpi) => {
-    if (kpi.label === "Gefundene Leads") {
+    if (kpi.label === "Discovered Leads") {
       return { ...kpi, value: String(Number(kpi.value) + 1) };
     }
-    if (kpi.label === "Qualifiziert") {
+    if (kpi.label === "Qualified") {
       return { ...kpi, value: String(Number(kpi.value) + 1) };
     }
     return kpi;
   });
-  const discovered = Number(kpis.find((kpi) => kpi.label === "Gefundene Leads")?.value ?? leads.length);
+  const discovered = Number(kpis.find((kpi) => kpi.label === "Discovered Leads")?.value ?? leads.length);
   const scheduled = Number(kpis.find((kpi) => kpi.label === "Scheduled Calls")?.value ?? 0);
   const closingRate = discovered ? `${Math.round((scheduled / discovered) * 100)}%` : "0%";
 
@@ -1461,7 +1490,7 @@ function RunList({ summary, dark = false }: { summary: DashboardSummary; dark?: 
           </article>
         ))
       ) : (
-        <div className="empty-state">Noch keine Agentenläufe.</div>
+        <div className="empty-state">No agent runs yet.</div>
       )}
     </div>
   );
@@ -1492,9 +1521,9 @@ function buildSwarmAgents(
       step: isActive("orchestrator") ? "Routing command" : "Waiting",
       position: "manager",
       logs: [
-        "Parst Command Intent",
-        "Prüft Agent-Verfügbarkeit",
-        recentFinderRun ? `Letzter Run: ${recentFinderRun.runId}` : "Noch kein Workflow-Run"
+        "Parses command intent",
+        "Checks agent availability",
+        recentFinderRun ? `Latest run: ${recentFinderRun.runId}` : "No workflow run yet"
       ]
     },
     {
@@ -1505,48 +1534,48 @@ function buildSwarmAgents(
       step: isActive("finder") ? "Searching Google Places" : "Ready",
       position: "finder",
       logs: [
-        "Kategorien: Autohaus, Logistik, Lagerhalle",
-        "Dedupliziert Place IDs",
-        "Sendet Kandidaten an Feasibility Ops"
+        "Categories: car dealership, logistics, warehouse",
+        "Deduplicates place IDs",
+        "Sends candidates to Feasibility Ops"
       ]
     },
     {
       id: "qualification",
       name: "Qualification Agent",
-      role: "Prüft Lead-Daten und Verkaufsreife.",
+      role: "Checks lead data and sales readiness.",
       status: statusFor("qualification"),
       step: isActive("qualification") ? "Scoring readiness" : "Idle",
       position: "qualification",
       logs: [
-        "Bewertet Lead Fit",
-        "Prüft Eigentümer-/Budget-Signale",
-        "Markiert Leads für Follow-up"
+        "Evaluates lead fit",
+        "Checks owner and budget signals",
+        "Marks leads for follow-up"
       ]
     },
     {
       id: "agent2",
       name: "Feasibility Ops Agent",
-      role: "Agent 2 Solar-Analyse, Dachbild, kWp und Profitabilität.",
+      role: "Agent 2 solar analysis, roof image, kWp, and profitability.",
       status: statusFor("agent2", summary.warnings.some((item) => item.includes("Solar")) ? "blocked" : "idle"),
       step: isActive("agent2") ? "Calculating kWp" : "Models loaded",
       position: "feasibility",
       logs: [
         "Geocoding Service verbunden",
         "Solar Service berechnet Potenzial",
-        "Decision Service setzt nächste Aktion"
+        "Decision Service sets the next action"
       ]
     },
     {
       id: "ghosting",
       name: "Call Agent",
-      role: "Startet Call-, Video- und E-Mail-Pipelines für ausgewählte Leads.",
+      role: "Starts call, video, and email pipelines for selected leads.",
       status: statusFor("ghosting"),
       step: isActive("ghosting") ? "Calling lead" : "Call ready",
       position: "ghosting",
       logs: [
-        "Wartet auf Call Pipeline Start",
-        `Testmodus routet Calls auf ${agent1TestPhoneNumber}`,
-        "Übergibt Lead-Kontext an Agent 1"
+        "Waiting for call pipeline start",
+        `Test mode routes calls to ${agent1TestPhoneNumber}`,
+        "Passes lead context to Agent 1"
       ]
     }
   ];
@@ -1565,47 +1594,47 @@ function buildManagerTasks(
     {
       title: "Command verstehen",
       detail: transcript.length > 24
-        ? "Manager liest Intent, Stadt, Ziel-Agenten und gewünschte Aktion aus."
-        : "Wartet auf Spracheingabe oder Chat-Command.",
+        ? "Manager reads intent, city, target agents, and requested action."
+        : "Waiting for speech input or chat command.",
       agentId: "orchestrator",
       action: "plan",
       status: running ? "running" : latestRun ? "done" : "queued",
     },
     {
-      title: "Finder Agent aufrufen",
+      title: "Call Finder Agent",
       detail: running
-        ? "Manager ruft Finder Agent auf: Google Places liefert B2B-Kandidaten."
+        ? "Manager calls Finder Agent: Google Places returns B2B candidates."
         : hasLeads
-          ? `${summary.leads.length} Leads im letzten Finder-Kontext geladen.`
-          : "Noch kein Finder-Lauf im Dashboard-Kontext.",
+          ? `${summary.leads.length} leads loaded from the latest finder context.`
+          : "No finder run in dashboard context yet.",
       agentId: "finder",
       action: "finder",
       status: running ? "running" : hasLeads ? "done" : "queued",
     },
     {
-      title: "Solar Experten Agent aufrufen",
+      title: "Call Solar Expert Agent",
       detail: running
-        ? "Manager ruft Agent 2 Solar-Expert auf: Dachbild, kWp und Profitabilität werden bewertet."
+        ? "Manager calls Agent 2 Solar Expert: roof image, kWp, and profitability are evaluated."
         : latestRun
-          ? "Solar-Analyse aus dem letzten Workflow ist im Dashboard verfügbar."
-          : "Wartet auf qualifizierte Finder-Kandidaten.",
+          ? "Solar analysis from the latest workflow is available in the dashboard."
+          : "Waiting for qualified finder candidates.",
       agentId: "agent2",
       action: "agent2",
       status: running ? "running" : latestRun ? "done" : "queued",
     },
     {
-      title: "Qualification prüfen",
+      title: "Check qualification",
       detail: hasQualifiedLeads
-        ? "Qualifizierte Leads werden für Agent 1 und Follow-up vorbereitet."
-        : "Manager wartet auf Lead-Reife, Vision-Score und Profitabilität.",
+        ? "Qualified leads are prepared for Agent 1 and follow-up."
+        : "Manager is waiting for lead readiness, vision score, and profitability.",
       agentId: "qualification",
       action: "qualification",
       status: running ? "running" : hasQualifiedLeads ? "done" : "queued",
     },
     {
-      title: "Call Agent starten",
+      title: "Start Call Agent",
       detail: running
-        ? `Call/Video/E-Mail Payload wird vorbereitet; Testziel ist ${agent1TestPhoneNumber}.`
+        ? `Call/video/email payload is being prepared; test target is ${agent1TestPhoneNumber}.`
         : "Call Pipeline bleibt bereit.",
       agentId: "ghosting",
       action: "call_pipeline",
@@ -1617,31 +1646,31 @@ function buildManagerTasks(
 function buildLeadStandbyTasks(lead: FinderLead): ManagerTask[] {
   return [
     {
-      title: "Lead übernehmen",
-      detail: `Manager übernimmt ${lead.businessName} aus der Lead Inbox.`,
+      title: "Claim lead",
+      detail: `Manager claims ${lead.businessName} from the lead inbox.`,
       agentId: "orchestrator",
       action: "standby_claim_lead",
       status: "queued",
     },
     {
-      title: "Qualification prüfen",
-      detail: `${lead.businessName}: Lead-Daten, Verkaufsreife und B2B/B2C-Kontext prüfen.`,
+      title: "Check qualification",
+      detail: `${lead.businessName}: check lead data, sales readiness, and B2B/B2C context.`,
       agentId: "qualification",
       action: "standby_qualification",
       status: "queued",
     },
     {
-      title: "Solar Expert aufrufen",
-      detail: `${lead.solar.estimatedKwPeak.toFixed(1)} kWp, ${lead.solar.panelCount} Panels und Profitabilität bewerten.`,
+      title: "Call Solar Expert",
+      detail: `Evaluate ${lead.solar.estimatedKwPeak.toFixed(1)} kWp, ${lead.solar.panelCount} panels, and profitability.`,
       agentId: "agent2",
       action: "standby_agent2",
       status: "queued",
     },
     {
-      title: "Call Agent starten",
+      title: "Start Call Agent",
       detail: lead.sentToAgent1
-        ? `Agent 1 erneut starten; Testmodus nutzt ${agent1TestPhoneNumber} als Lead-Nummer.`
-        : `Agent 1 starten; Testmodus nutzt ${agent1TestPhoneNumber} als Lead-Nummer.`,
+        ? `Start Agent 1 again; test mode uses ${agent1TestPhoneNumber} as the lead number.`
+        : `Start Agent 1; test mode uses ${agent1TestPhoneNumber} as the lead number.`,
       agentId: "ghosting",
       action: "standby_follow_up",
       status: "queued",
@@ -1653,16 +1682,16 @@ function buildVoiceLeadCallTasks(request: VoiceLeadCallRequest): ManagerTask[] {
   const modeLabel = request.callMode === "warm" ? "Warm Call" : "Cold Call";
   return [
     {
-      title: "Lead aus Voice Command waehlen",
+      title: "Select lead from voice command",
       detail: request.leadMatchedByName
-        ? `${request.lead.businessName} wurde im Sprachbefehl erkannt.`
-        : `${request.lead.businessName} wurde als naechster verfuegbarer Lead gewaehlt.`,
+        ? `${request.lead.businessName} was recognized in the voice command.`
+        : `${request.lead.businessName} was selected as the next available lead.`,
       agentId: "orchestrator",
       action: "voice_select_lead",
       status: "queued",
     },
     {
-      title: `${modeLabel} starten`,
+      title: `Start ${modeLabel}`,
       detail: `Call Agent startet den ${modeLabel} mit Lead-Kontext und Voice-Notiz.`,
       agentId: "ghosting",
       action: "voice_custom_call",
@@ -1681,7 +1710,7 @@ function normalizeManagerTasks(tasks: ManagerTaskPlanItem[]): ManagerTask[] {
   }));
   return normalized.length
     ? normalized
-    : buildManagerTasks(fallbackSummary, "idle", "Manager wartet auf einen Command.");
+    : buildManagerTasks(fallbackSummary, "idle", "Manager is waiting for a command.");
 }
 
 function shouldRunWorkflowForTask(task: ManagerTask) {
@@ -1842,7 +1871,7 @@ function markTraceTaskRunning(
   return [
     ...updated,
     {
-      title: event.businessName ? `Prüfe ${event.businessName}` : event.step,
+      title: event.businessName ? `Checking ${event.businessName}` : event.step,
       detail,
       agentId,
       action: "finder_trace",
