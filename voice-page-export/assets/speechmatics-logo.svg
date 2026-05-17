@@ -1,0 +1,7 @@
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="speechmaticsTitle">
+  <title id="speechmaticsTitle">Speechmatics</title>
+  <rect width="256" height="256" fill="white"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M128 49C84.3695 49 49 84.3695 49 128C49 171.63 84.3695 207 128 207C139.07 207 149.608 204.724 159.169 200.618L145.669 166.108C140.319 168.603 134.351 170 128 170C104.804 170 86 151.196 86 128C86 104.804 104.804 86 128 86C134.235 86 140.153 87.3571 145.475 89.7924L159.022 55.2705C149.494 51.2389 139.002 49 128 49Z" fill="black"/>
+  <path d="M147.962 49H184L145.475 89.7924L128 128L145.669 166.108L184 207H147.962C166.493 193.709 178.5 171.948 178.5 147.5C178.5 123.052 166.493 101.291 147.962 88C136.335 79.6614 121.821 74.75 106.25 74.75C121.821 74.75 136.335 69.8386 147.962 49Z" fill="black"/>
+  <text x="128" y="238" text-anchor="middle" font-family="Inter, Arial, Helvetica, sans-serif" font-size="26" font-weight="900" letter-spacing="1.5" fill="black">SPEECHMATICS</text>
+</svg>
