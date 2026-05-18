@@ -1,7 +1,7 @@
 export type AgentStatus = "READY" | "RUNNING" | "DONE" | "WARNING" | "ERROR";
 
 export type AgentId = "orchestrator" | "agent1" | "agent2" | "agent1_1" | "finder";
-export type SwarmAgentId = AgentId | "qualification" | "ghosting";
+export type SwarmAgentId = AgentId | "qualification" | "ghosting" | "telegram";
 
 export type DashboardKpi = {
   label: string;

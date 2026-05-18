@@ -76,18 +76,31 @@ class SolarService:
         try:
             timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.get(
-                    self.settings.google_maps_static_url,
-                    params={
-                        "center": f"{geocode.latitude},{geocode.longitude}",
-                        "zoom": self.settings.google_maps_static_zoom,
-                        "size": self.settings.google_maps_static_size,
-                        "scale": self.settings.google_maps_static_scale,
-                        "maptype": "satellite",
-                        "format": "png",
-                        "key": self.settings.maps_static_api_key,
-                    },
-                )
+                params = {
+                    "center": f"{geocode.latitude},{geocode.longitude}",
+                    "zoom": self.settings.google_maps_static_zoom,
+                    "size": self.settings.google_maps_static_size,
+                    "scale": self.settings.google_maps_static_scale,
+                    "maptype": "satellite",
+                    "format": "png",
+                    "key": self.settings.maps_static_api_key,
+                }
+                response = await client.get(self.settings.google_maps_static_url, params=params)
+                image_warning = None
+                if not response.is_success:
+                    image_warning = _maps_static_error_message(response)
+                    fallback_params = {
+                        **params,
+                        "maptype": "roadmap",
+                        "markers": f"color:0x0F4C5C|{geocode.latitude},{geocode.longitude}",
+                    }
+                    fallback_response = await client.get(
+                        self.settings.google_maps_static_url,
+                        params=fallback_params,
+                    )
+                    if fallback_response.is_success:
+                        response = fallback_response
+                        image_warning = f"{image_warning}; using roadmap fallback image"
                 if not response.is_success:
                     return RoofVisualization(
                         roofImageSource=RoofImageSource.UNAVAILABLE,
@@ -111,6 +124,7 @@ class SolarService:
                 return RoofVisualization(
                     roofImageUrl=f"/agent2/roof-image/{image_id}.png",
                     roofImageSource=RoofImageSource.GOOGLE_MAPS_STATIC,
+                    imageWarning=image_warning,
                 )
         except httpx.HTTPError:
             return RoofVisualization(

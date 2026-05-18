@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     )
     speechmatics_api_key: str | None = None
     speechmatics_realtime_url: str = "wss://eu2.rt.speechmatics.com/v2/en"
+    speechmatics_batch_url: str = "https://asr.api.speechmatics.com/v2/jobs/"
     speechmatics_sample_rate: int = 8000
     twilio_account_sid: str | None = None
     twilio_auth_token: str | None = None
@@ -46,6 +47,12 @@ class Settings(BaseSettings):
     twilio_record_calls: bool = False
     twilio_voice_language: str = "en-US"
     twilio_voice_name: str = "Polly.Joanna"
+    telegram_bot_token: str | None = None
+    telegram_bot_username: str = "agent1solarbot"
+    telegram_control_bot_token: str | None = None
+    telegram_control_bot_username: str = "solarcontrolbot"
+    telegram_webhook_secret: str | None = None
+    telegram_public_base_url: str | None = None
     call_recording_email_to: str | None = None
     call_recording_email_from: str | None = None
     smtp_host: str | None = None

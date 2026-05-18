@@ -36,6 +36,12 @@ Open:
 - `http://localhost:8000/health`
 - `http://localhost:8000/agent2/sample-response`
 
+Frontend demo routes:
+
+- `http://127.0.0.1:5173/` opens the current Solar Lead Hub dashboard.
+- `http://127.0.0.1:5173/voice` opens the current voice control UI.
+- `http://127.0.0.1:5173/demo` opens the demo landing page.
+
 ## Finder Agent Workflow
 
 1. `GET /finder/stream` or `POST /finder/run` receives only a city.
@@ -210,6 +216,39 @@ If the returned `geocodeSource` is `MOCK`, the coordinates are demo fallback coo
 For real satellite roof images, also enable **Maps Static API** in the same Google Cloud project.
 For real business discovery, enable **Places API (New)** and keep
 `USE_MOCK_PLACES=false`.
+
+## Telegram Bot
+
+The current backend also exposes the Agent 1 Telegram lead channel:
+
+- `POST /webhooks/telegram` receives Telegram webhook updates.
+- `POST /api/telegram/set-webhook` registers the webhook when `TELEGRAM_BOT_TOKEN` and a public base URL are configured.
+- `backend/scripts/telegram_polling_bot.py` can be used for local polling when no public HTTPS URL is available.
+
+Set these in `.env`:
+
+```env
+TELEGRAM_BOT_TOKEN=your_bot_token
+TELEGRAM_BOT_USERNAME=agent1solarbot
+TELEGRAM_WEBHOOK_SECRET=optional_shared_secret
+TELEGRAM_PUBLIC_BASE_URL=https://your-public-backend.example
+SPEECHMATICS_API_KEY=your_speechmatics_key_for_voice_messages
+SPEECHMATICS_BATCH_URL=https://asr.api.speechmatics.com/v2/jobs/
+```
+
+In Telegram, send a normal text message or voice message to control the same
+manager flow used by the Voice UI. Voice messages are transcribed through
+Speechmatics, passed to the Manager Agent, and the bot keeps one progress
+message updated via Telegram `editMessageText`, similar to a compact
+Perplexity-style status card. `/voice` explicitly starts this control mode.
+
+Use `/new` to start the customer intake. The bot detects the customer language
+from the first message or Telegram profile language and also offers
+Deutsch/English buttons. Each intake answer can be text or a Telegram voice
+message; voice is transcribed through Speechmatics before the same intake step
+continues. Use `/finalize` to add the collected lead to the existing Lead Hub
+dashboard, or `/start <leadId>` to continue with an existing lead in a Telegram
+messenger thread.
 
 ## Project Shape
 

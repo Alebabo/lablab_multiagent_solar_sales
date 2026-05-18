@@ -4,14 +4,22 @@ import {
   Activity,
   ArrowRight,
   Bot,
+  BarChart3,
+  CheckCircle2,
+  Cpu,
+  FileText,
   Mail,
   PhoneCall,
   Plus,
   Play,
   Search,
   Send,
+  Sparkles,
   Square,
-  SunMedium
+  Sun,
+  SunMedium,
+  Workflow,
+  Zap
 } from "lucide-react";
 import { loadCallRecordings, loadCallTranscripts, loadDashboard, planManagerCommand, runLeadAgent1, runTwilioDefaultCall, runWorkflow, runWorkflowStream } from "./api";
 import type {
@@ -105,9 +113,259 @@ const emptyManualLeadForm: ManualLeadForm = {
 };
 
 function App() {
+  if (window.location.pathname === "/solaria" || window.location.pathname === "/landing") {
+    return <SolariaLandingPage />;
+  }
+  if (window.location.pathname === "/demo") return <DemoLandingPage />;
   if (window.location.pathname === "/voice") return <VoicePage />;
   if (window.location.pathname === "/agent-log") return <AgentLogPage />;
   return <DashboardPage />;
+}
+
+function SolariaLandingPage() {
+  const features = [
+    {
+      icon: Sparkles,
+      title: "AI lead qualification",
+      detail: "Incoming requests are scored, enriched, and prioritized automatically."
+    },
+    {
+      icon: Cpu,
+      title: "Automated planning",
+      detail: "Satellite roof measurement, module layout, shading, and yield forecasts in seconds."
+    },
+    {
+      icon: FileText,
+      title: "Proposals in 2 minutes",
+      detail: "Branding, components, pricing, and incentives packaged into a customer-ready PDF."
+    },
+    {
+      icon: Workflow,
+      title: "Project workflow",
+      detail: "From lead to commissioning: tasks, documents, installers, and appointments."
+    },
+    {
+      icon: BarChart3,
+      title: "Forecasting & CRM",
+      detail: "Pipeline, conversion, and margins at a glance for sales and leadership."
+    },
+    {
+      icon: Zap,
+      title: "Integrations",
+      detail: "Accounting, inverter brands, email, calendar, Twilio, and Telegram in one workflow."
+    }
+  ];
+  const demoPoints = [
+    "Address plus satellite roof analysis",
+    "Consumption and modules sized automatically",
+    "Yield, CO2, and payback in real time",
+    "Lead score and sales handoff"
+  ];
+
+  return (
+    <main className="solaria-page">
+      <header className="solaria-nav">
+        <a className="solaria-brand" href="/">
+          <Sun size={18} />
+          Solaria
+        </a>
+        <nav>
+          <a href="#product">Product</a>
+          <a href="#demo">Demo</a>
+          <a href="/demo">Lead Hub</a>
+          <a href="/voice">Voice UI</a>
+        </nav>
+      </header>
+
+      <section className="solaria-hero">
+        <div className="solaria-hero-copy">
+          <span className="solaria-pill">
+            <Sparkles size={14} />
+            New: real-time AI lead qualification
+          </span>
+          <h1>
+            The AI operating system for <span>solar installers</span>
+          </h1>
+          <p>
+            Plan PV systems, qualify leads automatically, create proposals, and manage projects
+            from one AI-powered platform.
+          </p>
+          <div className="solaria-actions">
+            <a className="primary-action" href="/demo">
+              Start demo
+              <ArrowRight size={16} />
+            </a>
+            <a className="secondary-action" href="#product">Explore product</a>
+          </div>
+        </div>
+        <div className="solaria-visual" aria-label="Solaria live workflow preview">
+          <div className="solaria-orbit">
+            <span />
+            <span />
+            <span />
+          </div>
+          <div className="solaria-panel">
+            <div className="solaria-panel-head">
+              <div>
+                <strong>Solar configurator</strong>
+                <small>Step 2 of 4</small>
+              </div>
+              <SunMedium size={22} />
+            </div>
+            <div className="solaria-field">
+              <small>Address</small>
+              <span>10 Mueller Street, Munich 80469</span>
+            </div>
+            <div className="solaria-metrics">
+              <div>
+                <small>Roof area</small>
+                <strong>78 sqm</strong>
+              </div>
+              <div>
+                <small>System size</small>
+                <strong>12.4 kWp</strong>
+              </div>
+            </div>
+            <div className="solaria-score">
+              <span>Lead score</span>
+              <strong>92</strong>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="solaria-logo-band" aria-label="Installer logos">
+        {["SolarTec", "EnerGo", "VoltWorks", "SunFix", "PV Pros", "GreenGrid"].map((name) => (
+          <span key={name}>{name}</span>
+        ))}
+      </section>
+
+      <section id="product" className="solaria-section">
+        <div className="solaria-section-head">
+          <p className="eyebrow">Product</p>
+          <h2>One platform. From first lead to inverter commissioning.</h2>
+        </div>
+        <div className="solaria-feature-grid">
+          {features.map((feature) => {
+            const Icon = feature.icon;
+            return (
+              <article key={feature.title}>
+                <Icon size={22} />
+                <h3>{feature.title}</h3>
+                <p>{feature.detail}</p>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      <section id="demo" className="solaria-demo-card">
+        <div>
+          <p className="eyebrow">Live demo</p>
+          <h2>Try the Solar Lead Hub.</h2>
+          <p>
+            See in 60 seconds how a homeowner submits a request and how AI scores it, plans it,
+            and prepares it for your sales team.
+          </p>
+          <ul>
+            {demoPoints.map((point) => (
+              <li key={point}>
+                <CheckCircle2 size={16} />
+                {point}
+              </li>
+            ))}
+          </ul>
+          <a className="primary-action" href="/demo">
+            Open Lead Hub demo
+            <ArrowRight size={16} />
+          </a>
+        </div>
+        <div className="solaria-stats">
+          <article>
+            <strong>18 min</strong>
+            <span>from lead to sales action</span>
+          </article>
+          <article>
+            <strong>4</strong>
+            <span>connected agent channels</span>
+          </article>
+          <article>
+            <strong>24/7</strong>
+            <span>voice and chat intake</span>
+          </article>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function DemoLandingPage() {
+  return (
+    <main className="demo-page">
+      <header className="demo-topbar">
+        <strong>PinguSolarAI</strong>
+        <nav>
+          <a href="/">Dashboard</a>
+          <a href="/voice">Voice UI</a>
+          <a href="/agent-log">Agent Log</a>
+        </nav>
+      </header>
+
+      <section className="demo-hero">
+        <div className="demo-hero-copy">
+          <p className="eyebrow">Solar Lead Hub Demo</p>
+          <h1>From city to qualified solar sales action.</h1>
+          <p>
+            The demo connects Finder, Agent 2 feasibility checks, Agent 1 follow-up,
+            Twilio voice, and the newly attached Telegram lead channel into one
+            operator flow.
+          </p>
+          <div className="demo-actions">
+            <a className="primary-action" href="/voice">
+              Open voice control
+              <ArrowRight size={16} />
+            </a>
+            <a className="secondary-action" href="/#leads">Open lead hub</a>
+          </div>
+        </div>
+        <div className="demo-signal-board" aria-label="Demo workflow">
+          <article>
+            <span>01</span>
+            <strong>Find leads</strong>
+            <p>Start a city search and collect B2B or B2C solar prospects.</p>
+          </article>
+          <article>
+            <span>02</span>
+            <strong>Score potential</strong>
+            <p>Agent 2 enriches addresses with solar potential and decision signals.</p>
+          </article>
+          <article>
+            <span>03</span>
+            <strong>Follow up</strong>
+            <p>Agent 1 can continue by Twilio call, dashboard handoff, or Telegram chat.</p>
+          </article>
+        </div>
+      </section>
+
+      <section className="demo-channel-grid">
+        <article>
+          <PhoneCall size={22} />
+          <strong>Twilio Voice</strong>
+          <p>Live call flow with preferred-language handling and dashboard transcripts.</p>
+        </article>
+        <article>
+          <Send size={22} />
+          <strong>Telegram Bot</strong>
+          <p>Formula intake, existing lead deep links, and lead-aware chat replies.</p>
+        </article>
+        <article>
+          <SunMedium size={22} />
+          <strong>Solar Expert</strong>
+          <p>Roof potential, kWp estimate, profitability, and qualification reason.</p>
+        </article>
+      </section>
+    </main>
+  );
 }
 
 function DashboardPage() {
@@ -950,8 +1208,8 @@ function VoicePage() {
       }
 
       const plan = await planManagerCommand(currentCommand);
-      const plannedTasks = normalizeManagerTasks(plan.tasks);
-      const city = plan.city || extractCity(currentCommand) || defaultCity;
+      const plannedTasks = withTelegramTask(normalizeManagerTasks(plan.tasks), currentCommand);
+      const city = cleanExtractedCity(plan.city) || cleanExtractedCity(extractCity(currentCommand)) || defaultCity;
       const asksLeadCount = plan.answerMode === "direct" || plan.intent === "lead_count" || isLeadCountQuestion(currentCommand);
       const callsNextLead = isCallNextLeadIntent(currentCommand, plan.intent);
       let response: WorkflowResponse | null = null;
@@ -1123,7 +1381,7 @@ function VoicePage() {
           <svg className="swarm-lines" viewBox="0 0 100 100" aria-hidden="true">
             {agents.map((agent) => (
               <g
-                className={agent.status === "active" ? "active" : ""}
+                className={`${agent.position} ${agent.status === "active" ? "active" : ""}`}
                 key={agent.id}
               >
                 <path
@@ -1577,6 +1835,19 @@ function buildSwarmAgents(
         `Test mode routes calls to ${agent1TestPhoneNumber}`,
         "Passes lead context to Agent 1"
       ]
+    },
+    {
+      id: "telegram",
+      name: "Telegram Agent",
+      role: "Continues qualified leads through Telegram chat and formula intake.",
+      status: statusFor("telegram"),
+      step: isActive("telegram") ? "Syncing chat context" : "Bot ready",
+      position: "telegram",
+      logs: [
+        "Accepts /formula intake",
+        "Deep-links existing leads with /start",
+        "Replies with lead-aware solar context"
+      ]
     }
   ];
 }
@@ -1640,6 +1911,15 @@ function buildManagerTasks(
       action: "call_pipeline",
       status: running ? "running" : latestRun ? "done" : "queued",
     },
+    {
+      title: "Sync Telegram Bot",
+      detail: running
+        ? "Telegram context is prepared for chat handoff without starting a phone call."
+        : "Telegram Bot remains ready for formula intake and lead deep links.",
+      agentId: "telegram",
+      action: "telegram_handoff",
+      status: running ? "running" : latestRun ? "done" : "queued",
+    },
   ];
 }
 
@@ -1673,6 +1953,13 @@ function buildLeadStandbyTasks(lead: FinderLead): ManagerTask[] {
         : `Start Agent 1; test mode uses ${agent1TestPhoneNumber} as the lead number.`,
       agentId: "ghosting",
       action: "standby_follow_up",
+      status: "queued",
+    },
+    {
+      title: "Prepare Telegram handoff",
+      detail: `Telegram Bot can continue ${lead.businessName} by chat using the lead ID.`,
+      agentId: "telegram",
+      action: "standby_telegram",
       status: "queued",
     },
   ];
@@ -1711,6 +1998,24 @@ function normalizeManagerTasks(tasks: ManagerTaskPlanItem[]): ManagerTask[] {
   return normalized.length
     ? normalized
     : buildManagerTasks(fallbackSummary, "idle", "Manager is waiting for a command.");
+}
+
+function withTelegramTask(tasks: ManagerTask[], command: string): ManagerTask[] {
+  const normalized = normalizeForVoiceMatch(command);
+  const mentionsTelegram = normalized.includes("telegram") || normalized.includes("bot") || normalized.includes("chat");
+  if (!mentionsTelegram || tasks.some((task) => task.agentId === "telegram" || task.action.includes("telegram"))) {
+    return tasks;
+  }
+  return [
+    ...tasks,
+    {
+      title: "Prepare Telegram handoff",
+      detail: "Telegram Bot receives the same lead context for chat follow-up; no phone call is started.",
+      agentId: "telegram",
+      action: "telegram_handoff",
+      status: "queued",
+    },
+  ];
 }
 
 function shouldRunWorkflowForTask(task: ManagerTask) {
@@ -1881,14 +2186,20 @@ function markTraceTaskRunning(
 }
 
 function normalizeSwarmAgentId(agentId: string): SwarmAgent["id"] {
-  if (agentId === "finder" || agentId === "agent2" || agentId === "qualification" || agentId === "ghosting") {
+  if (
+    agentId === "finder"
+    || agentId === "agent2"
+    || agentId === "qualification"
+    || agentId === "ghosting"
+    || agentId === "telegram"
+  ) {
     return agentId;
   }
   return "orchestrator";
 }
 
 function logAgentRunId(agentId: SwarmAgent["id"]): AgentId {
-  if (agentId === "qualification" || agentId === "ghosting") return "orchestrator";
+  if (agentId === "qualification" || agentId === "ghosting" || agentId === "telegram") return "orchestrator";
   return agentId;
 }
 
@@ -1903,11 +2214,28 @@ function iconForAgent(agentId: AgentId) {
 }
 
 function iconForSwarmAgent(agentId: SwarmAgent["id"]) {
-  if (agentId === "orchestrator") return <GeminiMark />;
+  if (agentId === "orchestrator") {
+    return <BrandLogo src="/assets/brands/google-gemini.svg" alt="Google Gemini" />;
+  }
+  if (agentId === "finder") {
+    return <BrandLogo src="/assets/brands/google.svg" alt="Google" />;
+  }
+  if (agentId === "agent2") {
+    return <BrandLogo src="/assets/brands/google.svg" alt="Google" />;
+  }
   if (agentId === "qualification") return <FeatherlessMark />;
-  if (agentId === "ghosting") return <PhoneCall size={20} />;
+  if (agentId === "ghosting") {
+    return <BrandLogo src="/assets/brands/twilio.svg" alt="Twilio" />;
+  }
+  if (agentId === "telegram") {
+    return <BrandLogo src="/assets/brands/telegram.svg" alt="Telegram" />;
+  }
   const Icon = iconForAgent(agentId);
   return <Icon size={20} />;
+}
+
+function BrandLogo({ src, alt }: { src: string; alt: string }) {
+  return <img className="brand-logo" src={src} alt={alt} />;
 }
 
 function GeminiMark() {
@@ -1979,7 +2307,8 @@ function lineEnd(position: string) {
     finder: { x: 18, y: 36 },
     qualification: { x: 24, y: 78 },
     feasibility: { x: 76, y: 36 },
-    ghosting: { x: 82, y: 78 }
+    ghosting: { x: 82, y: 78 },
+    telegram: { x: 50, y: 86 }
   }[position] ?? { x: 50, y: 50 };
 }
 
@@ -2018,6 +2347,15 @@ function extractCity(value: string) {
     }
   }
   return null;
+}
+
+function cleanExtractedCity(value?: string | null) {
+  if (!value) return null;
+  const cleaned = value
+    .replace(/\s+(and|und)\s+(prepare|sync|start|open|call|telegram|bot|chat|handoff|uebergabe|übergabe)\b.*$/i, "")
+    .replace(/\s+(prepare|sync)\s+(telegram|bot|chat|handoff)\b.*$/i, "")
+    .trim();
+  return cleaned.length > 1 ? cleaned : null;
 }
 
 createRoot(document.getElementById("root")!).render(

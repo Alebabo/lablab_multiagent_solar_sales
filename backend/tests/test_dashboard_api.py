@@ -8,7 +8,13 @@ from app.models import (
     FinderLead,
     FinderRunResponse,
     FinderSolarSummary,
+    GeocodeDataSource,
     LeadType,
+    NextAction,
+    ProjectDecision,
+    ResourceLevel,
+    RoofImageSource,
+    SolarDataSource,
     VisionAnalysis,
 )
 
@@ -145,6 +151,77 @@ def test_run_agent1_manual_lead_uses_local_demo_fallback() -> None:
     assert payload["run"]["status"] == "DONE"
     assert payload["run"]["result"]["status"] == "SCHEDULED"
     assert payload["run"]["result"]["sent"] is True
+
+
+def test_agent1_offer_workflow_creates_offer_handoff_and_pdf(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "ingested_leads_path", tmp_path / "ingested_leads.json")
+    monkeypatch.setattr(main, "agent1_workflow_store", main.Agent1WorkflowStore(tmp_path / "agent1_workflows.json"))
+    main._store_ingested_lead(
+        main._finder_lead_from_values(
+            lead_id="AGENT1-OFFER-TEST",
+            lead_type=LeadType.B2C,
+            business_name="Offer Test Lead",
+            category="Residential solar",
+            address="Testweg 1, Frankfurt",
+            phone="+491631501562",
+            website=None,
+            qualification_reason="Residential solar; Speicher: Ja",
+            sent_to_agent1=False,
+            agent1_status=Agent1DeliveryStatus.SCHEDULED,
+        )
+    )
+
+    async def fake_evaluate(request):
+        return ProjectDecision(
+            leadId=request.leadId,
+            inputAddress=request.address,
+            formattedAddress=request.address,
+            latitude=50.1,
+            longitude=8.6,
+            placeId=None,
+            geocodeSource=GeocodeDataSource.MOCK,
+            solarSource=SolarDataSource.MOCK,
+            fallbackWarning=None,
+            roofImageUrl=None,
+            roofImageSource=RoofImageSource.UNAVAILABLE,
+            imageryDate=None,
+            imageWarning=None,
+            panelCount=30,
+            panelCapacityWatts=400,
+            estimatedKwPeak=12.0,
+            yearlyEnergyKwh=11000,
+            roofOrientationScore=0.7,
+            roofPitchScore=0.7,
+            annualSavingsEstimate=2400,
+            paybackYears=9.5,
+            estimatedPriceMin=22000,
+            estimatedPriceMax=28000,
+            leadFitScore=0.8,
+            profitabilityScore=0.8,
+            ghostingRiskScore=0.3,
+            decision=Decision.PURSUE,
+            resourceLevel=ResourceLevel.MEDIUM_TOUCH,
+            nextAction=NextAction.GENERATE_OFFER_AND_SCHEDULE_CONSULTATION,
+            assignedRep="Sales Rep 1",
+            reasoning="Good test fit",
+        )
+
+    monkeypatch.setattr(main.evaluation_service, "evaluate", fake_evaluate)
+    client = TestClient(main.app)
+
+    run = client.post("/api/workflows/AGENT1-OFFER-TEST/run", json={"startCall": False})
+    offer = client.get("/api/leads/AGENT1-OFFER-TEST/offer")
+    handoff = client.get("/api/leads/AGENT1-OFFER-TEST/handoff")
+    pdf = client.get("/api/leads/AGENT1-OFFER-TEST/offer.pdf")
+
+    assert run.status_code == 200
+    assert run.json()["status"] == "hub_offer_ready"
+    assert offer.status_code == 200
+    assert offer.json()["systemSizeKwp"] == 12.0
+    assert handoff.status_code == 200
+    assert handoff.json()["offer"]["leadId"] == "AGENT1-OFFER-TEST"
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF")
 
 
 def test_orchestrator_workflow_runs_finder(monkeypatch, tmp_path) -> None:
@@ -295,6 +372,29 @@ def test_cold_lead_not_interested_collects_reason_and_rebuttal() -> None:
     assert "What email address should we send" in email_response.text
 
 
+def test_manual_twilio_call_respects_real_call_safety_flag(monkeypatch) -> None:
+    monkeypatch.setattr(main.settings, "twilio_account_sid", "AC_TEST")
+    monkeypatch.setattr(main.settings, "twilio_auth_token", "token")
+    monkeypatch.setattr(main.settings, "twilio_from_number", "+16202872019")
+    monkeypatch.setattr(main.settings, "twilio_public_base_url", "https://example.test")
+    monkeypatch.setattr(main.settings, "twilio_allow_real_manual_calls", False)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/twilio/outbound/default-call",
+        json={
+            "leadId": "MANUAL-SAFETY",
+            "businessName": "Manual Safety",
+            "source": "MOCK",
+            "isManualLead": True,
+            "toNumber": "+491631501562",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Real manual Twilio calls are disabled"
+
+
 def test_dashboard_lead_payload_includes_saved_preference(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(main, "lead_preferences_path", tmp_path / "lead_preferences.json")
     monkeypatch.setattr(main, "ingested_leads_path", tmp_path / "ingested_leads.json")
@@ -342,3 +442,398 @@ def test_dashboard_lead_payload_includes_saved_preference(monkeypatch, tmp_path)
 
     assert response.status_code == 200
     assert response.json()["leads"][0]["preferredLanguage"] == "de"
+
+
+def test_telegram_formula_creates_visible_lead(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main, "ingested_leads_path", tmp_path / "ingested_leads.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    sent: list[dict[str, object]] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(payload)
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 12345}, "text": "/formula"}},
+    )
+    assert response.status_code == 200
+    response = client.post(
+        "/webhooks/telegram",
+        json={"callback_query": {"id": "lang-1", "data": "lang_de", "message": {"chat": {"id": 12345}}}},
+    )
+    assert response.status_code == 200
+
+    for text in [
+        "Anna Telegram",
+        "+491631501562",
+        "Sonnenweg 12, Berlin",
+        "B2C",
+        "Ja",
+        "Ja",
+        "Telefon",
+        "/finalize",
+    ]:
+        response = client.post(
+            "/webhooks/telegram",
+            json={"message": {"chat": {"id": 12345}, "text": text}},
+        )
+        assert response.status_code == 200
+
+    dashboard = client.get("/dashboard/summary").json()
+    lead = next(item for item in dashboard["leads"] if item["businessName"] == "Anna Telegram")
+    assert lead["leadType"] == "B2C"
+    assert lead["phone"] == "+491631501562"
+    assert any("Lead ist im Solar Lead Hub" in str(item["text"]) for item in sent)
+
+
+def test_telegram_start_detects_language_and_collects_extended_lead(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main, "ingested_leads_path", tmp_path / "ingested_leads.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    sent: list[dict[str, object]] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(payload)
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 22334}, "from": {"language_code": "en"}, "text": "/start"}},
+    )
+    assert response.status_code == 200
+    response = client.post(
+        "/webhooks/telegram",
+        json={"callback_query": {"id": "lang-2", "data": "lang_en", "message": {"chat": {"id": 22334}}}},
+    )
+    assert response.status_code == 200
+
+    for text in [
+        "Alex Customer",
+        "+491631501563",
+        "Solar Street 12, Munich",
+        "B2C",
+        "yes",
+        "yes",
+        "phone",
+        "/finalize",
+    ]:
+        response = client.post(
+            "/webhooks/telegram",
+            json={
+                "message": {
+                    "chat": {"id": 22334},
+                    "from": {"language_code": "en"},
+                    "text": text,
+                }
+            },
+        )
+        assert response.status_code == 200
+
+    assert "Please choose the language first" in str(sent[0]["text"])
+    dashboard = client.get("/dashboard/summary").json()
+    lead = next(item for item in dashboard["leads"] if item["businessName"] == "Alex Customer")
+    assert lead["leadType"] == "B2C"
+    assert lead["category"] == "Residential solar"
+    assert "Speicher: Ja" in lead["qualificationReason"]
+
+
+def test_telegram_voice_answer_uses_speechmatics_transcript(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main, "ingested_leads_path", tmp_path / "ingested_leads.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    monkeypatch.setattr(main.settings, "speechmatics_api_key", "speechmatics-test-key")
+    sent: list[str] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(str(payload["text"]))
+        return {"ok": True}
+
+    async def fake_transcribe_voice(file_id, lang):
+        assert file_id == "voice-file-id"
+        assert lang == "de"
+        return "Anna Voice"
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    monkeypatch.setattr(main, "_telegram_transcribe_voice", fake_transcribe_voice)
+    client = TestClient(main.app)
+
+    start = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 44556}, "from": {"language_code": "de"}, "text": "/start"}},
+    )
+    language = client.post(
+        "/webhooks/telegram",
+        json={"callback_query": {"id": "lang-3", "data": "lang_de", "message": {"chat": {"id": 44556}}}},
+    )
+    voice = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 44556}, "from": {"language_code": "de"}, "voice": {"file_id": "voice-file-id"}}},
+    )
+
+    assert start.status_code == 200
+    assert language.status_code == 200
+    assert voice.status_code == 200
+    assert voice.json()["status"] == "intake_name_saved"
+    assert any("Verstanden: Anna Voice" in text for text in sent)
+    session = main._telegram_session("44556")
+    assert session["data"]["name"] == "Anna Voice"
+    assert session["currentStep"] == "phone"
+
+
+def test_telegram_voice_without_speechmatics_key_is_safe(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    monkeypatch.setattr(main.settings, "speechmatics_api_key", None)
+    sent: list[str] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(str(payload["text"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 66778}, "from": {"language_code": "en"}, "voice": {"file_id": "voice-file-id"}}},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "voice_not_configured"
+    assert any("SPEECHMATICS_API_KEY is not configured" in text for text in sent)
+
+
+def test_telegram_binary_questions_have_clickable_answers(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    sent: list[dict[str, object]] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(payload)
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 77889}, "from": {"language_code": "de"}, "text": "/new"}},
+    )
+    assert response.status_code == 200
+    assert sent[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "lang_de"
+    response = client.post(
+        "/webhooks/telegram",
+        json={"callback_query": {"id": "lang-4", "data": "lang_de", "message": {"chat": {"id": 77889}}}},
+    )
+    assert response.status_code == 200
+    assert "reply_markup" not in sent[-1]
+
+    for text in [
+        "Binary Tester",
+        "+491631501564",
+        "Teststrasse 1, Berlin",
+    ]:
+        response = client.post(
+            "/webhooks/telegram",
+            json={"message": {"chat": {"id": 77889}, "from": {"language_code": "de"}, "text": text}},
+        )
+        assert response.status_code == 200
+
+    lead_type_prompt = sent[-1]
+    assert lead_type_prompt["reply_markup"]["inline_keyboard"][0] == [
+        {"text": "Privater Haushalt", "callback_data": "answer:leadType:B2C"},
+        {"text": "Unternehmen", "callback_data": "answer:leadType:B2B"},
+    ]
+
+    callback = client.post(
+        "/webhooks/telegram",
+        json={
+            "callback_query": {
+                "id": "callback-1",
+                "data": "answer:leadType:B2B",
+                "message": {"chat": {"id": 77889}},
+            }
+        },
+    )
+
+    assert callback.status_code == 200
+    assert callback.json()["status"] == "intake_leadType_saved"
+    session = main._telegram_session("77889")
+    assert session["data"]["leadType"] == "B2B"
+    assert session["currentStep"] == "ownership"
+
+
+def test_telegram_language_menu_supports_four_languages(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    sent: list[dict[str, object]] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(payload)
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    client = TestClient(main.app)
+
+    start = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 88990}, "from": {"language_code": "es"}, "text": "/start"}},
+    )
+    spanish = client.post(
+        "/webhooks/telegram",
+        json={"callback_query": {"id": "lang-es", "data": "lang_es", "message": {"chat": {"id": 88990}}}},
+    )
+
+    assert start.status_code == 200
+    assert spanish.status_code == 200
+    assert sent[0]["reply_markup"]["inline_keyboard"] == [
+        [
+            {"text": "Deutsch", "callback_data": "lang_de"},
+            {"text": "Italiano", "callback_data": "lang_it"},
+        ],
+        [
+            {"text": "English", "callback_data": "lang_en"},
+            {"text": "Español", "callback_data": "lang_es"},
+        ],
+    ]
+    assert "Idioma configurado" in str(sent[-1]["text"])
+    assert main._telegram_session("88990")["lang"] == "es"
+
+
+def test_telegram_messenger_replies_for_existing_lead(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main, "ingested_leads_path", tmp_path / "ingested_leads.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    sent: list[str] = []
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        if method == "sendMessage":
+            sent.append(str(payload["text"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    main._store_ingested_lead(
+        main._finder_lead_from_values(
+            lead_id="TG-EXISTING",
+            lead_type=LeadType.B2C,
+            business_name="Telegram Existing",
+            category="Residential solar",
+            address="Sonnenweg 12, Berlin",
+            phone="+491631501562",
+            website=None,
+            qualification_reason="Telegram test lead",
+            sent_to_agent1=False,
+            agent1_status=Agent1DeliveryStatus.SCHEDULED,
+        )
+    )
+    client = TestClient(main.app)
+
+    start = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 67890}, "text": "/start TG-EXISTING"}},
+    )
+    reply = client.post(
+        "/webhooks/telegram",
+        json={"message": {"chat": {"id": 67890}, "text": "Was kostet das?"}},
+    )
+
+    assert start.status_code == 200
+    assert reply.status_code == 200
+    assert reply.json()["status"] == "messenger_replied"
+    assert any("Wirtschaftlichkeit" in text or "kWp" in text for text in sent)
+
+
+def test_telegram_control_splits_multi_todo_command() -> None:
+    todos = main._telegram_split_control_todos(
+        "Bereite Leads fuer naechste Woche vor und qualifiziere danach die Leads aus Frankfurt"
+    )
+
+    assert todos == [
+        "Bereite Leads fuer naechste Woche vor",
+        "qualifiziere die Leads aus Frankfurt",
+    ]
+    assert main._telegram_extract_city_from_todo(todos[1]) == "Frankfurt"
+
+
+def test_telegram_control_detects_named_and_due_lead_actions() -> None:
+    assert main._telegram_parse_lead_action("starte den Lead Alessandro") == {
+        "type": "start_named",
+        "scope": "one",
+        "name": "Alessandro",
+    }
+    assert main._telegram_parse_lead_action("rufe den lead von gestern an") == {
+        "type": "start_recent",
+        "scope": "one",
+        "when": "yesterday",
+    }
+    assert main._telegram_parse_lead_action("starte alle Leads die morgen faellig sind") == {
+        "type": "start_due",
+        "scope": "all",
+        "due": "tomorrow",
+    }
+
+
+def test_telegram_control_deletes_temporary_thoughts_before_final(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(main, "telegram_sessions_path", tmp_path / "telegram_sessions.json")
+    monkeypatch.setattr(main.settings, "telegram_bot_token", "test-token")
+    sent_texts: list[str] = []
+    edited_texts: list[str] = []
+    deleted_ids: list[int] = []
+    next_message_id = 100
+
+    async def fake_telegram_api(method, payload, *, raise_for_missing_token=True):
+        nonlocal next_message_id
+        if method == "sendMessage":
+            next_message_id += 1
+            sent_texts.append(str(payload["text"]))
+            return {"ok": True, "result": {"message_id": next_message_id}}
+        if method == "editMessageText":
+            edited_texts.append(str(payload["text"]))
+            return {"ok": True}
+        if method == "deleteMessage":
+            deleted_ids.append(int(payload["message_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    async def fake_execute_todo(todo, lang, progress, thoughts):
+        return {"status": "ok", "summary": f"done {todo}"}
+
+    monkeypatch.setattr(main, "_telegram_api_request", fake_telegram_api)
+    monkeypatch.setattr(main, "_telegram_execute_control_todo", fake_execute_todo)
+    client = TestClient(main.app)
+
+    response = client.post(
+        "/webhooks/telegram",
+        json={
+            "message": {
+                "chat": {"id": 99123},
+                "from": {"language_code": "de"},
+                "text": "Bereite Leads fuer naechste Woche vor und qualifiziere danach die Leads aus Frankfurt",
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["todos"] == [
+        "Bereite Leads fuer naechste Woche vor",
+        "qualifiziere die Leads aus Frankfurt",
+    ]
+    assert deleted_ids
+    assert "Todos:" in edited_texts[-1]
+    assert "[x] 1. Bereite Leads fuer naechste Woche vor" in edited_texts[-1]
+    assert "[x] 2. qualifiziere die Leads aus Frankfurt" in edited_texts[-1]
+    assert "done qualifiziere die Leads aus Frankfurt" in edited_texts[-1]

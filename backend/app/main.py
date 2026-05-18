@@ -1,8 +1,11 @@
 import asyncio
 import base64
+import contextvars
+import hashlib
 import json
+import re
 import smtplib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote
@@ -43,18 +46,33 @@ from app.models import (
     model_to_jsonable,
 )
 from app.services.agent1 import Agent1WebhookService
+from app.services.agent1_workflow import (
+    Agent1WorkflowStore,
+    create_agent1_workflow_record,
+    render_offer_pdf_bytes,
+)
 from app.services.decision import DecisionService
 from app.services.evaluation import EvaluationService
 from app.services.finder import BusinessFinderService
 from app.services.geocoding import GeocodingService
 from app.services.lead_normalizer import WebsiteLeadNormalizer
-from app.services.manager import ManagerPlannerService
+from app.services.manager import (
+    ManagerPlannerService,
+    extract_city,
+    is_call_next_lead_command,
+    is_lead_count_question,
+)
 from app.services.orchestrator import OrchestratorService
 from app.services.places import PlacesService
 from app.services.solar import SolarService
+from app.services import telegram_agent
 from app.services.vision import FeatherlessVisionService
 
 settings = get_settings()
+telegram_bot_token_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "telegram_bot_token_context",
+    default=None,
+)
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
@@ -80,6 +98,7 @@ evaluation_service = EvaluationService(
 places_service = PlacesService(settings)
 vision_service = FeatherlessVisionService(settings)
 agent1_service = Agent1WebhookService(settings)
+agent1_workflow_store = Agent1WorkflowStore()
 lead_normalizer = WebsiteLeadNormalizer()
 manager_planner_service = ManagerPlannerService(settings)
 business_finder_service = BusinessFinderService(
@@ -103,6 +122,7 @@ call_metrics_path = Path(__file__).resolve().parents[1] / "runtime" / "call_metr
 call_recordings_path = Path(__file__).resolve().parents[1] / "runtime" / "call_recordings.json"
 lead_preferences_path = Path(__file__).resolve().parents[1] / "runtime" / "lead_preferences.json"
 ingested_leads_path = Path(__file__).resolve().parents[1] / "runtime" / "ingested_leads.json"
+telegram_sessions_path = Path(__file__).resolve().parents[1] / "runtime" / "telegram_sessions.json"
 answered_call_sids: set[str] = set()
 
 
@@ -202,6 +222,92 @@ async def simulate_call_agent(request: CallAgentLeadInput) -> CallAgentSimulatio
     return _build_call_agent_simulation(request)
 
 
+@app.post("/api/telegram/set-webhook")
+async def set_telegram_webhook() -> dict[str, object]:
+    if not settings.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN is not configured")
+    public_base_url = _telegram_public_base_url()
+    if not public_base_url:
+        raise HTTPException(
+            status_code=400,
+            detail="TELEGRAM_PUBLIC_BASE_URL or TWILIO_PUBLIC_BASE_URL is not configured",
+        )
+    payload: dict[str, object] = {
+        "url": f"{public_base_url}/webhooks/telegram",
+        "allowed_updates": ["message", "callback_query"],
+    }
+    if settings.telegram_webhook_secret:
+        payload["secret_token"] = settings.telegram_webhook_secret
+    telegram = await _telegram_api_request("setWebhook", payload)
+    return {"ok": bool(telegram.get("ok")), "webhookUrl": payload["url"], "telegram": telegram}
+
+
+@app.post("/api/telegram/control/set-webhook")
+async def set_telegram_control_webhook() -> dict[str, object]:
+    if not settings.telegram_control_bot_token:
+        raise HTTPException(status_code=400, detail="TELEGRAM_CONTROL_BOT_TOKEN is not configured")
+    public_base_url = _telegram_public_base_url()
+    if not public_base_url:
+        raise HTTPException(
+            status_code=400,
+            detail="TELEGRAM_PUBLIC_BASE_URL or TWILIO_PUBLIC_BASE_URL is not configured",
+        )
+    payload: dict[str, object] = {
+        "url": f"{public_base_url}/webhooks/telegram/control",
+        "allowed_updates": ["message", "callback_query"],
+    }
+    if settings.telegram_webhook_secret:
+        payload["secret_token"] = settings.telegram_webhook_secret
+    token = telegram_bot_token_context.set(settings.telegram_control_bot_token)
+    try:
+        telegram = await _telegram_api_request("setWebhook", payload)
+    finally:
+        telegram_bot_token_context.reset(token)
+    return {"ok": bool(telegram.get("ok")), "webhookUrl": payload["url"], "telegram": telegram}
+
+
+@app.post("/webhooks/telegram")
+async def telegram_webhook(request: Request) -> dict[str, object]:
+    if settings.telegram_webhook_secret:
+        received_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+        if received_secret != settings.telegram_webhook_secret:
+            raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret")
+    update = await request.json()
+    return await _handle_telegram_update(update if isinstance(update, dict) else {})
+
+
+@app.post("/webhooks/telegram/control")
+async def telegram_control_webhook(request: Request) -> dict[str, object]:
+    if settings.telegram_webhook_secret:
+        received_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+        if received_secret != settings.telegram_webhook_secret:
+            raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret")
+    update = await request.json()
+    asyncio.create_task(
+        _handle_telegram_update_background(
+            update if isinstance(update, dict) else {},
+            bot_token=settings.telegram_control_bot_token,
+            force_voice_control=True,
+        )
+    )
+    return {"ok": True, "status": "queued"}
+
+
+async def _handle_telegram_update_background(
+    update: dict[str, object],
+    *,
+    bot_token: str | None,
+    force_voice_control: bool,
+) -> None:
+    token = telegram_bot_token_context.set(bot_token)
+    try:
+        await _handle_telegram_update(update, force_voice_control=force_voice_control)
+    except Exception as exc:
+        print(f"Telegram background update failed: {exc}")
+    finally:
+        telegram_bot_token_context.reset(token)
+
+
 @app.get("/call-agent/transcripts")
 async def get_call_agent_transcripts(
     leadId: str | None = Query(default=None),
@@ -284,6 +390,72 @@ async def normalize_website_lead(request: WebsiteLeadNormalizeRequest):
 @app.post("/agent2/evaluate", response_model=ProjectDecision)
 async def evaluate(request: AddressEvaluationRequest) -> ProjectDecision:
     return await evaluation_service.evaluate(request)
+
+
+@app.post("/api/workflows/{lead_id}/run")
+async def run_agent1_offer_workflow(lead_id: str, request: Request) -> dict[str, object]:
+    payload = await _optional_json_body(request)
+    record = await _run_agent1_offer_workflow(lead_id, start_call=bool(payload.get("startCall") or payload.get("start_call")))
+    return record
+
+
+@app.get("/api/leads/{lead_id}/offer")
+async def get_agent1_offer(lead_id: str) -> dict[str, object]:
+    record = agent1_workflow_store.get(lead_id)
+    if not record or not record.get("offer"):
+        raise HTTPException(status_code=404, detail="Lead offer not found")
+    return record["offer"]
+
+
+@app.get("/api/leads/{lead_id}/handoff")
+async def get_agent1_handoff(lead_id: str) -> dict[str, object]:
+    record = agent1_workflow_store.get(lead_id)
+    if not record or not record.get("handoff"):
+        raise HTTPException(status_code=404, detail="Lead handoff not found")
+    return record["handoff"]
+
+
+@app.get("/api/leads/{lead_id}/offer.pdf")
+async def get_agent1_offer_pdf(lead_id: str) -> Response:
+    record = agent1_workflow_store.get(lead_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Lead offer not found")
+    return Response(
+        content=render_offer_pdf_bytes(record),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="solar_offer_{lead_id}.pdf"'},
+    )
+
+
+@app.post("/api/leads/{lead_id}/call")
+async def start_agent1_qualification_call(lead_id: str, request: Request) -> dict[str, object]:
+    payload = await _optional_json_body(request)
+    record = agent1_workflow_store.get(lead_id)
+    if not record:
+        record = await _run_agent1_offer_workflow(lead_id, start_call=False)
+    lead = record.get("lead") if isinstance(record.get("lead"), dict) else {}
+    call_payload = {
+        "leadId": lead_id,
+        "businessName": lead.get("businessName") or lead_id,
+        "source": lead.get("source") or "MOCK",
+        "isManualLead": True,
+        "toNumber": payload.get("toNumber") or lead.get("phone"),
+        "requestedToNumber": payload.get("toNumber") or lead.get("phone"),
+        "callMode": payload.get("callMode") or "warm",
+        "preferredLanguage": payload.get("preferredLanguage") or lead.get("preferredLanguage") or "de",
+        "callGoal": payload.get("callGoal") or "Nachqualifizierung fuer Solar-Angebot und naechste Schritte.",
+        "callNotes": payload.get("callNotes") or "Agent 1 offer workflow qualification call.",
+    }
+    if not call_payload["toNumber"]:
+        raise HTTPException(status_code=422, detail="Lead has no phone number for Agent 1 call")
+    call = await _start_twilio_default_call_from_payload(call_payload)
+    record["agent1Qualification"] = {
+        **(record.get("agent1Qualification") if isinstance(record.get("agent1Qualification"), dict) else {}),
+        "status": "qualification_call_started",
+        "call": call,
+    }
+    agent1_workflow_store.save(lead_id, record)
+    return {"ok": True, "leadId": lead_id, "call": call}
 
 
 @app.post("/finder/run", response_model=FinderRunResponse)
@@ -532,6 +704,10 @@ async def twilio_media_stream(websocket: WebSocket) -> None:
 
 @app.post("/twilio/outbound/default-call")
 async def twilio_outbound_default_call(request: Request) -> dict[str, object]:
+    return await _start_twilio_default_call_from_payload(await _optional_json_body(request))
+
+
+async def _start_twilio_default_call_from_payload(request_payload: dict[str, object]) -> dict[str, object]:
     if not settings.twilio_account_sid or not settings.twilio_auth_token:
         raise HTTPException(status_code=500, detail="Twilio credentials are not configured")
     if not settings.twilio_from_number:
@@ -539,7 +715,6 @@ async def twilio_outbound_default_call(request: Request) -> dict[str, object]:
     if not settings.twilio_public_base_url:
         raise HTTPException(status_code=500, detail="TWILIO_PUBLIC_BASE_URL is not configured")
 
-    request_payload = await _optional_json_body(request)
     lead_id = str(request_payload.get("leadId") or "")[:120] or None
     business_name = str(request_payload.get("businessName") or "your business")[:160]
     call_mode = _normalize_call_mode(request_payload.get("callMode"))
@@ -558,6 +733,8 @@ async def twilio_outbound_default_call(request: Request) -> dict[str, object]:
         or bool(lead_id and lead_id.upper().startswith("MANUAL-"))
     )
     requested_to_number = _normalize_phone_number(request_payload.get("toNumber"))
+    if is_manual_lead and requested_to_number and not settings.twilio_allow_real_manual_calls:
+        raise HTTPException(status_code=403, detail="Real manual Twilio calls are disabled")
     if is_manual_lead and requested_to_number:
         to_number = requested_to_number
         to_number_mode = "real_manual_number"
@@ -652,6 +829,1634 @@ async def _optional_json_body(request: Request) -> dict[str, object]:
     return payload if isinstance(payload, dict) else {}
 
 
+async def _run_agent1_offer_workflow(lead_id: str, *, start_call: bool = False) -> dict[str, object]:
+    lead = _find_lead_for_agent1_workflow(lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail=f"Lead {lead_id} not found")
+    decision = await evaluation_service.evaluate(
+        AddressEvaluationRequest(
+            leadId=lead.leadId,
+            name=lead.businessName,
+            address=lead.address,
+            batteryInterest="speicher" in lead.qualificationReason.lower(),
+            budgetRange="unknown",
+        )
+    )
+    record = create_agent1_workflow_record(
+        lead=lead,
+        decision=decision,
+        public_base_url=_telegram_public_base_url(),
+    )
+    if start_call and lead.phone:
+        call = await _start_twilio_default_call_from_payload(
+            {
+                "leadId": lead.leadId,
+                "businessName": lead.businessName,
+                "source": lead.source.value,
+                "isManualLead": True,
+                "toNumber": lead.phone,
+                "requestedToNumber": lead.phone,
+                "callMode": "warm",
+                "preferredLanguage": lead.preferredLanguage.value,
+                "callGoal": "Nachqualifizierung fuer Solar-Angebot und naechste Schritte.",
+                "callNotes": "Started from Agent 1 offer workflow.",
+            }
+        )
+        qualification = record.get("agent1Qualification") if isinstance(record.get("agent1Qualification"), dict) else {}
+        record["agent1Qualification"] = {**qualification, "status": "qualification_call_started", "call": call}
+    agent1_workflow_store.save(lead.leadId, record)
+    return record
+
+
+def _find_lead_for_agent1_workflow(lead_id: str) -> FinderLead | None:
+    for lead in _load_ingested_leads() + list(orchestrator_service.dashboard_summary().leads):
+        if lead.leadId == lead_id:
+            return lead
+    return None
+
+
+def _telegram_public_base_url() -> str | None:
+    value = settings.telegram_public_base_url or settings.twilio_public_base_url
+    return value.rstrip("/") if value else None
+
+
+async def _telegram_api_request(
+    method: str,
+    payload: dict[str, object] | None = None,
+    *,
+    raise_for_missing_token: bool = True,
+) -> dict[str, object]:
+    bot_token = telegram_bot_token_context.get() or settings.telegram_bot_token
+    if not bot_token:
+        if raise_for_missing_token:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
+        return {"ok": False, "warning": "TELEGRAM_BOT_TOKEN is not configured"}
+    url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        response = await client.post(url, json=payload or {})
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Telegram API failed: {response.text[:300]}")
+    data = response.json()
+    return data if isinstance(data, dict) else {"ok": False, "raw": data}
+
+
+async def _handle_telegram_update(
+    update: dict[str, object],
+    *,
+    force_voice_control: bool = False,
+) -> dict[str, object]:
+    callback_query = update.get("callback_query")
+    if isinstance(callback_query, dict):
+        message = callback_query.get("message") if isinstance(callback_query.get("message"), dict) else {}
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        chat_id = str(chat.get("id") or "")
+        callback_data = str(callback_query.get("data") or "")
+        callback_query_id = str(callback_query.get("id") or "")
+        if callback_query_id:
+            await _telegram_api_request(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_query_id},
+                raise_for_missing_token=False,
+            )
+        if not chat_id:
+            return {"ok": False, "error": "No Telegram chat ID in callback"}
+        return await _telegram_handle_callback(chat_id, callback_data)
+
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return {"ok": True, "ignored": True}
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    chat_id = str(chat.get("id") or "")
+    user = message.get("from") if isinstance(message.get("from"), dict) else {}
+    text = str(message.get("text") or "").strip()
+    if not chat_id:
+        return {"ok": False, "error": "No Telegram chat ID in message"}
+    if _telegram_message_has_voice(message):
+        return await _telegram_handle_voice_message(chat_id, message, user, force_voice_control=force_voice_control)
+    if not text:
+        session = _telegram_session(chat_id)
+        lang = _telegram_detect_language("", user, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "unsupported_message"))
+        return {"ok": True, "ignored": "non_text"}
+    return await _telegram_handle_message(chat_id, text, user, force_voice_control=force_voice_control)
+
+
+async def _telegram_handle_callback(chat_id: str, callback_data: str) -> dict[str, object]:
+    session = _telegram_session(chat_id)
+    if callback_data.startswith("lang_"):
+        selected_lang = _telegram_normalize_lang(callback_data.removeprefix("lang_"))
+        if selected_lang not in {"de", "en", "it", "es"}:
+            return {"ok": True, "ignored": "unknown_language"}
+        if session.get("mode") != "language":
+            session["lang"] = selected_lang
+            _save_telegram_session(chat_id, session)
+            await _telegram_send_message(
+                chat_id,
+                f"{_telegram_text(selected_lang, 'language_set')}\n\n{_telegram_resume_prompt(session, selected_lang)}",
+                reply_markup=_telegram_question_markup(selected_lang, str(session.get("currentStep") or "")),
+            )
+            return {"ok": True, "status": "language_set", "lang": selected_lang}
+        return await _telegram_start_intake_after_language(chat_id, session, selected_lang)
+    if callback_data.startswith("answer:"):
+        parts = callback_data.split(":", 2)
+        if len(parts) != 3:
+            return {"ok": True, "ignored": "invalid_answer_callback"}
+        _, step, value = parts
+        lang = str(session.get("lang") or "de")
+        if session.get("mode") != "intake":
+            await _telegram_send_message(chat_id, _telegram_text(lang, "idle"))
+            return {"ok": True, "ignored": "answer_without_intake"}
+        current_step = str(session.get("currentStep") or "name")
+        if step != current_step:
+            await _telegram_send_message(
+                chat_id,
+                _telegram_question(lang, current_step),
+                reply_markup=_telegram_question_markup(lang, current_step),
+            )
+            return {"ok": True, "ignored": "stale_answer_callback", "currentStep": current_step}
+        return await _telegram_formula_step(chat_id, session, value)
+    if callback_data.startswith("lead:"):
+        return await _telegram_handle_lead_shortcut(chat_id, callback_data)
+    return {"ok": True, "ignored": "unknown_callback"}
+
+
+async def _telegram_handle_message(
+    chat_id: str,
+    text: str,
+    user: dict[str, object] | None = None,
+    *,
+    force_voice_control: bool = False,
+) -> dict[str, object]:
+    session = _telegram_session(chat_id)
+    lang = _telegram_detect_language(text, user or {}, session)
+    session["lang"] = lang
+    command_parts = text.split(maxsplit=1) if text.startswith("/") else []
+    command = command_parts[0].lower() if command_parts else ""
+    command_arg = command_parts[1].strip() if len(command_parts) > 1 else ""
+
+    if force_voice_control and command == "/start":
+        session.update({"mode": "voice_control", "currentStep": "command"})
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "voice_control_ready"))
+        return {"ok": True, "status": "voice_control_ready", "lang": lang}
+    if force_voice_control and command not in {"/help", "/language"}:
+        session.update({"mode": "voice_control", "currentStep": "command"})
+        _save_telegram_session(chat_id, session)
+        return await _telegram_voice_control_step(chat_id, session, command_arg or text, lang)
+
+    if command in {"/voice", "/manager"}:
+        session.update({"mode": "voice_control", "currentStep": "command"})
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "voice_control_ready"))
+        if command_arg:
+            return await _telegram_voice_control_step(chat_id, session, command_arg, lang)
+        return {"ok": True, "status": "voice_control_ready", "lang": lang}
+    if command == "/start" and command_arg:
+        return await _telegram_start_existing_lead(chat_id, session, command_arg)
+    if command == "/start":
+        session = _telegram_language_selection_session(lang)
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(
+            chat_id,
+            _telegram_text(lang, "choose_language"),
+            reply_markup=_telegram_language_keyboard(),
+        )
+        return {"ok": True, "status": "language_selection_started", "lang": lang}
+    if command == "/help":
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "help"), reply_markup=_telegram_language_keyboard())
+        return {"ok": True, "status": "help_sent", "lang": lang}
+    if command == "/language":
+        await _telegram_send_message(
+            chat_id,
+            "Language / Sprache:",
+            reply_markup=_telegram_language_keyboard(),
+        )
+        return {"ok": True, "status": "language_menu_sent"}
+    if command in {"/formula", "/new"}:
+        session = _telegram_language_selection_session(lang)
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "choose_language"), reply_markup=_telegram_language_keyboard())
+        return {"ok": True, "status": "language_selection_started", "lang": lang}
+    if command == "/finalize":
+        return await _telegram_finalize(chat_id, session)
+
+    _save_telegram_session(chat_id, session)
+    if session.get("mode") == "language":
+        selected_lang = _telegram_language_from_text(text)
+        if selected_lang:
+            return await _telegram_start_intake_after_language(chat_id, session, selected_lang)
+        session = _telegram_new_intake_session(lang)
+        _save_telegram_session(chat_id, session)
+        return await _telegram_formula_step(chat_id, session, text)
+    if session.get("mode") == "intake":
+        return await _telegram_formula_step(chat_id, session, text)
+    if session.get("mode") == "messenger":
+        return await _telegram_messenger_step(chat_id, session, text)
+    if session.get("mode") == "voice_control":
+        return await _telegram_voice_control_step(chat_id, session, text, lang)
+
+    session.update({"mode": "voice_control", "currentStep": "command"})
+    _save_telegram_session(chat_id, session)
+    return await _telegram_voice_control_step(chat_id, session, text, lang)
+
+
+async def _telegram_start_existing_lead(
+    chat_id: str,
+    session: dict[str, object],
+    lead_id: str,
+) -> dict[str, object]:
+    lang = str(session.get("lang") or "de")
+    lead = _telegram_find_lead(lead_id)
+    if lead is None:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "lead_not_found"))
+        return {"ok": False, "status": "lead_not_found", "leadId": lead_id}
+    session.update(
+        {
+            "leadId": lead.leadId,
+            "mode": "messenger",
+            "currentStep": "conversation",
+            "turns": [{"role": "agent", "text": _telegram_text(lang, "messenger_intro")}],
+        }
+    )
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "messenger_intro"))
+    return {"ok": True, "status": "messenger_started_from_link", "leadId": lead.leadId}
+
+
+async def _telegram_start_intake_after_language(
+    chat_id: str,
+    session: dict[str, object],
+    lang: str,
+) -> dict[str, object]:
+    session = _telegram_new_intake_session(lang)
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(
+        chat_id,
+        f"{_telegram_text(lang, 'language_set')}\n\n{_telegram_text(lang, 'voice_hint')}\n\n{_telegram_text(lang, 'welcome_formula')}\n\n{_telegram_question(lang, 'name')}",
+    )
+    return {"ok": True, "status": "intake_started", "lang": lang}
+
+
+async def _telegram_formula_step(
+    chat_id: str,
+    session: dict[str, object],
+    text: str,
+) -> dict[str, object]:
+    lang = str(session.get("lang") or "de")
+    data = session.setdefault("data", {})
+    if not isinstance(data, dict):
+        data = {}
+        session["data"] = data
+    step = str(session.get("currentStep") or "name")
+    flow = _telegram_intake_flow()
+    if step not in flow:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "idle"))
+        return {"ok": True, "status": "intake_reset"}
+    field, next_step = flow[step]
+    data[field] = _telegram_normalize_answer(field, text)
+    session["currentStep"] = next_step
+    _save_telegram_session(chat_id, session)
+    if next_step == "done":
+        await _telegram_send_message(chat_id, _telegram_text(lang, "intake_done"))
+        return {"ok": True, "status": "intake_completed", "data": data}
+    await _telegram_send_message(
+        chat_id,
+        _telegram_question(lang, next_step),
+        reply_markup=_telegram_question_markup(lang, next_step),
+    )
+    return {"ok": True, "status": f"intake_{field}_saved"}
+
+
+async def _telegram_finalize(chat_id: str, session: dict[str, object]) -> dict[str, object]:
+    lang = str(session.get("lang") or "de")
+    data = session.get("data") if isinstance(session.get("data"), dict) else {}
+    if not data:
+        data = _telegram_standard_formula_data()
+        session["data"] = data
+    missing = [
+        field
+        for field in (
+            "name",
+            "phone",
+            "address",
+            "leadType",
+            "ownership",
+            "batteryInterest",
+            "preferredContact",
+        )
+        if not str(data.get(field) or "").strip()
+    ]
+    if missing:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "missing_formula"))
+        return {"ok": False, "status": "missing_formula", "missing": missing}
+
+    lead_id = str(data.get("leadId") or f"TG-{chat_id}-{int(datetime.now(timezone.utc).timestamp())}")[:120]
+    lead_type = LeadType.B2B if str(data.get("leadType") or "").upper() == "B2B" else LeadType.B2C
+    lead = _finder_lead_from_values(
+        lead_id=lead_id,
+        lead_type=lead_type,
+        business_name=str(data.get("name") or "Telegram Lead"),
+        category=_telegram_lead_category(data, lead_type),
+        address=str(data.get("address") or "Address pending"),
+        phone=_optional_str(data.get("phone")),
+        website=None,
+        qualification_reason=_telegram_qualification_reason(data),
+        sent_to_agent1=False,
+        agent1_status=Agent1DeliveryStatus.SCHEDULED,
+    )
+    _store_ingested_lead(lead)
+    session.update(
+        {
+            "leadId": lead.leadId,
+            "mode": "messenger",
+            "currentStep": "conversation",
+            "turns": [{"role": "agent", "text": _telegram_text(lang, "messenger_intro")}],
+        }
+    )
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "finalized"))
+    await _telegram_send_message(chat_id, _telegram_text(lang, "messenger_intro"))
+    return {"ok": True, "status": "messenger_started", "leadId": lead.leadId}
+
+
+async def _telegram_messenger_step(
+    chat_id: str,
+    session: dict[str, object],
+    text: str,
+) -> dict[str, object]:
+    lang = str(session.get("lang") or "de")
+    lead_id = str(session.get("leadId") or "")
+    lead = _telegram_find_lead(lead_id)
+    if lead is None:
+        session["mode"] = "none"
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "lead_not_found"))
+        return {"ok": False, "status": "messenger_missing_lead"}
+    turns = session.get("turns") if isinstance(session.get("turns"), list) else []
+    response = await telegram_agent.generate_reply(
+        lead=lead.model_dump(mode="json"),
+        session=session,
+        text=text,
+        lang=lang,
+    )
+    turns = [*turns, {"role": "customer", "text": text}, {"role": "agent", "text": response}][-24:]
+    session["turns"] = turns
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(chat_id, response)
+    return {"ok": True, "status": "messenger_replied", "leadId": lead.leadId}
+
+
+class _TelegramProgressMessage:
+    def __init__(self, chat_id: str, lang: str) -> None:
+        self.chat_id = chat_id
+        self.lang = lang
+        self.message_id: int | None = None
+
+    async def update(self, text: str) -> None:
+        if self.message_id is None:
+            response = await _telegram_send_message(self.chat_id, text)
+            result = response.get("result") if isinstance(response.get("result"), dict) else {}
+            try:
+                self.message_id = int(result.get("message_id"))
+            except (TypeError, ValueError):
+                self.message_id = None
+            return
+        await _telegram_edit_message(self.chat_id, self.message_id, text)
+
+
+class _TelegramEphemeralThoughts:
+    def __init__(self, chat_id: str) -> None:
+        self.chat_id = chat_id
+        self.message_ids: list[int] = []
+
+    async def show(self, text: str) -> None:
+        response = await _telegram_send_message(self.chat_id, text)
+        result = response.get("result") if isinstance(response.get("result"), dict) else {}
+        try:
+            self.message_ids.append(int(result.get("message_id")))
+        except (TypeError, ValueError):
+            pass
+
+    async def clear(self) -> None:
+        for message_id in self.message_ids:
+            await _telegram_delete_message(self.chat_id, message_id)
+        self.message_ids = []
+
+
+async def _telegram_voice_control_step(
+    chat_id: str,
+    session: dict[str, object],
+    text: str,
+    lang: str,
+) -> dict[str, object]:
+    command = text.strip()
+    if not command:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "voice_control_ready"))
+        return {"ok": True, "status": "empty_voice_command"}
+
+    session["mode"] = "voice_control"
+    session["currentStep"] = "command"
+    session["lastCommand"] = command
+    _save_telegram_session(chat_id, session)
+
+    progress = _TelegramProgressMessage(chat_id, lang)
+    thoughts = _TelegramEphemeralThoughts(chat_id)
+    try:
+        return await _telegram_run_manager_command(chat_id, command, lang, progress, thoughts)
+    except Exception as exc:
+        await thoughts.clear()
+        await progress.update(_telegram_format_progress(lang, command, [f"Fehler: {exc}" if lang == "de" else f"Error: {exc}"]))
+        return {"ok": False, "status": "voice_control_failed", "error": str(exc)}
+
+
+async def _telegram_run_manager_command(
+    chat_id: str,
+    command: str,
+    lang: str,
+    progress: _TelegramProgressMessage,
+    thoughts: _TelegramEphemeralThoughts,
+) -> dict[str, object]:
+    todos = _telegram_split_control_todos(command)
+    steps = [_telegram_status_line(lang, "received", command)]
+    todo_lines = _telegram_todo_lines(lang, todos, active_index=0 if todos else None)
+    await progress.update(_telegram_format_progress(lang, command, [*steps, *todo_lines]))
+    await thoughts.show(_telegram_thought_text(lang, "split", len(todos)))
+
+    results: list[dict[str, object]] = []
+    final_lines: list[str] = []
+    for todo_index, todo in enumerate(todos):
+        await thoughts.show(_telegram_thought_text(lang, "route", todo))
+        await progress.update(
+            _telegram_format_progress(
+                lang,
+                command,
+                [*steps, *_telegram_todo_lines(lang, todos, active_index=todo_index, completed_count=todo_index)],
+            )
+        )
+        result = await _telegram_execute_control_todo(todo, lang, progress, thoughts)
+        results.append(result)
+        final_lines.append(str(result.get("summary") or todo))
+
+    await thoughts.clear()
+    final = _telegram_final_todo_summary(lang, final_lines)
+    await progress.update(
+        _telegram_format_progress(
+            lang,
+            command,
+            [
+                *steps,
+                *_telegram_todo_lines(lang, todos, completed_count=len(todos)),
+                _telegram_status_line(lang, "done", final),
+            ],
+        )
+    )
+    return {"ok": True, "status": "voice_control_done", "todos": todos, "results": results}
+
+
+async def _telegram_execute_control_todo(
+    todo: str,
+    lang: str,
+    progress: _TelegramProgressMessage,
+    thoughts: _TelegramEphemeralThoughts,
+) -> dict[str, object]:
+    lookup_lead = _telegram_find_lead_for_command(todo)
+    if lookup_lead is not None:
+        await thoughts.clear()
+        await _telegram_send_lead_card(progress.chat_id, lookup_lead, lang)
+        return {"status": "lead_card_sent", "summary": f"Lead angezeigt: {lookup_lead.businessName}", "leadId": lookup_lead.leadId}
+
+    lead_action = _telegram_parse_lead_action(todo)
+    if lead_action:
+        return await _telegram_execute_lead_action(todo, lead_action, lang, progress)
+
+    if _telegram_is_prepare_todo(todo):
+        summary = (
+            "Lead-Vorbereitung fuer naechste Woche geplant: Dashboard pruefen, Faelligkeiten sortieren, Follow-ups vorbereiten."
+            if lang == "de"
+            else "Lead prep for next week planned: review dashboard, sort due leads, prepare follow-ups."
+        )
+        await thoughts.show(_telegram_thought_text(lang, "light", "prepare"))
+        return {"status": "prepared", "summary": summary}
+
+    plan = await manager_planner_service.plan(ManagerCommandRequest(command=todo))
+    if _telegram_plan_needs_no_workflow(todo, plan):
+        summary = (
+            f"Manager hat {len(plan.tasks)} Todo(s) erkannt; kein Agentenlauf noetig."
+            if lang == "de"
+            else f"Manager recognized {len(plan.tasks)} todo(s); no agent run needed."
+        )
+        return {"status": "planned_only", "summary": summary, "plan": plan.model_dump(mode="json")}
+
+    if is_call_next_lead_command(todo) or plan.intent == "call_next_lead":
+        call_result = await _telegram_start_next_lead_call(lang, progress, todo, [])
+        return {"status": "call_started", "summary": f"Call gestartet: {call_result.get('to')}", "call": call_result}
+
+    city = (_telegram_extract_city_from_todo(todo) or plan.city or extract_city(todo) or "Frankfurt am Main").strip()
+    should_answer_direct = plan.answerMode == "direct" or plan.intent == "lead_count" or is_lead_count_question(todo)
+
+    for index, task in enumerate(plan.tasks):
+        await progress.update(
+            _telegram_format_progress(
+                lang,
+                todo,
+                [_telegram_task_progress_line([f"{idx + 1}. {item.title}" for idx, item in enumerate(plan.tasks)], index, active=True)],
+            )
+        )
+        await asyncio.sleep(0.05)
+
+    response = await orchestrator_service.run_workflow(WorkflowRequest(city=city))
+    response = _workflow_with_lead_preferences(response)
+    dashboard = _dashboard_with_ingested_leads(response.dashboard)
+    response = response.model_copy(update={"dashboard": _dashboard_with_call_kpis(dashboard)})
+
+    if should_answer_direct:
+        noun = "Lead" if response.finder.discoveredCount == 1 else "Leads"
+        final = (
+            f"Fertig. In {city} habe ich {response.finder.discoveredCount} {noun} gefunden; "
+            f"{response.finder.qualifiedCount} qualifiziert."
+            if lang == "de"
+            else f"Done. I found {response.finder.discoveredCount} {noun} in {city}; "
+            f"{response.finder.qualifiedCount} qualified."
+        )
+    else:
+        final = (
+            f"Workflow fertig: {response.finder.discoveredCount} Leads gefunden, "
+            f"{response.finder.qualifiedCount} qualifiziert, "
+            f"{response.finder.sentToAgent1Count} fuer Agent 1 vorbereitet."
+            if lang == "de"
+            else f"Workflow complete: {response.finder.discoveredCount} leads found, "
+            f"{response.finder.qualifiedCount} qualified, "
+            f"{response.finder.sentToAgent1Count} prepared for Agent 1."
+        )
+    first_lead = response.finder.leads[0] if response.finder.leads else None
+    if first_lead:
+        final = f"{final}\n\nDashboard: /?leadId={first_lead.leadId}#leads"
+    return {
+        "status": "voice_control_workflow_done",
+        "summary": final,
+        "city": city,
+        "plan": plan.model_dump(mode="json"),
+        "finder": response.finder.model_dump(mode="json"),
+    }
+
+
+async def _telegram_start_next_lead_call(
+    lang: str,
+    progress: _TelegramProgressMessage,
+    command: str,
+    steps: list[str],
+) -> dict[str, object]:
+    dashboard = _dashboard_with_ingested_leads(orchestrator_service.dashboard_summary())
+    lead = next((item for item in dashboard.leads if item.phone or item.source != BusinessLeadSource.MOCK), None)
+    await progress.update(_telegram_format_progress(lang, command, [*steps, _telegram_status_line(lang, "calling", lead.businessName if lead else "default")]))
+    payload: dict[str, object] = {"callMode": "warm" if "warm" in command.lower() else "cold"}
+    if lead:
+        payload.update(
+            {
+                "leadId": lead.leadId,
+                "businessName": lead.businessName,
+                "source": lead.source.value,
+                "isManualLead": lead.source == BusinessLeadSource.MOCK,
+                "toNumber": lead.phone,
+                "requestedToNumber": lead.phone,
+                "address": lead.address,
+                "preferredLanguage": lead.preferredLanguage.value,
+            }
+        )
+    result = await _start_twilio_default_call_from_payload(payload)
+    await progress.update(
+        _telegram_format_progress(
+            lang,
+            command,
+            [*steps, _telegram_status_line(lang, "done", f"Twilio: {result.get('status')} -> {result.get('to')}")],
+        )
+    )
+    return result
+
+
+async def _telegram_execute_lead_action(
+    todo: str,
+    lead_action: dict[str, object],
+    lang: str,
+    progress: _TelegramProgressMessage,
+) -> dict[str, object]:
+    leads = _telegram_select_leads_for_action(todo, lead_action)
+    if not leads:
+        summary = (
+            "Kein passender Lead gefunden."
+            if lang == "de"
+            else "No matching lead found."
+        )
+        return {"status": "lead_not_found", "summary": summary, "action": lead_action}
+
+    if lead_action.get("scope") != "all":
+        leads = leads[:1]
+    results: list[dict[str, object]] = []
+    for lead in leads:
+        await progress.update(
+            _telegram_format_progress(
+                lang,
+                todo,
+                [_telegram_status_line(lang, "calling", lead.businessName)],
+            )
+        )
+        payload = {**_telegram_call_payload_for_lead(lead), "callMode": "warm" if "warm" in todo.lower() else "cold"}
+        results.append(await _start_twilio_default_call_from_payload(payload))
+    names = ", ".join(lead.businessName for lead in leads)
+    summary = (
+        f"Lead gestartet: {names}"
+        if len(leads) == 1
+        else f"{len(leads)} Leads gestartet: {names}"
+    )
+    return {"status": "lead_action_started", "summary": summary, "leads": [lead.leadId for lead in leads], "calls": results}
+
+
+async def _telegram_handle_lead_shortcut(chat_id: str, callback_data: str) -> dict[str, object]:
+    parts = callback_data.split(":", 2)
+    if len(parts) != 3:
+        return {"ok": True, "ignored": "invalid_lead_callback"}
+    _, action, token = parts
+    lead_id = _telegram_resolve_lead_shortcut(chat_id, token)
+    lead = _telegram_find_lead(lead_id) if lead_id else None
+    lang = str(_telegram_session(chat_id).get("lang") or "de")
+    if lead is None:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "lead_not_found"))
+        return {"ok": False, "status": "lead_not_found"}
+    if action == "show":
+        await _telegram_send_lead_card(chat_id, lead, lang)
+        return {"ok": True, "status": "lead_card_sent", "leadId": lead.leadId}
+    if action == "call":
+        return await _telegram_shortcut_call_lead(chat_id, lead, lang)
+    if action == "offer":
+        return await _telegram_shortcut_create_offer(chat_id, lead, lang)
+    if action == "send_offer":
+        return await _telegram_shortcut_send_offer(chat_id, lead, lang)
+    return {"ok": True, "ignored": "unknown_lead_action"}
+
+
+async def _telegram_shortcut_call_lead(chat_id: str, lead: FinderLead, lang: str) -> dict[str, object]:
+    if not lead.phone:
+        await _telegram_send_message(chat_id, "Dieser Lead hat keine Telefonnummer." if lang == "de" else "This lead has no phone number.")
+        return {"ok": False, "status": "lead_missing_phone", "leadId": lead.leadId}
+    result = await _start_twilio_default_call_from_payload(_telegram_call_payload_for_lead(lead))
+    await _telegram_send_message(chat_id, f"Call gestartet: {lead.businessName}\nStatus: {result.get('status')}\nZiel: {result.get('to')}")
+    return {"ok": True, "status": "lead_call_started", "leadId": lead.leadId, "call": result}
+
+
+async def _telegram_shortcut_create_offer(chat_id: str, lead: FinderLead, lang: str) -> dict[str, object]:
+    record = await _run_agent1_offer_workflow(lead.leadId, start_call=False)
+    offer = record.get("offer") if isinstance(record.get("offer"), dict) else {}
+    pdf_url = str(record.get("offerPdfUrl") or record.get("offerPdfLocalUrl") or "")
+    if pdf_url.startswith("/"):
+        pdf_url = f"{(_telegram_public_base_url() or '').rstrip()}{pdf_url}"
+    message = (
+        f"Angebot erstellt fuer {lead.businessName}\n"
+        f"Paket: {offer.get('packageName') or 'SolarPingu PV Paket'}\n"
+        f"Groesse: {offer.get('systemSizeKwp') or lead.solar.estimatedKwPeak} kWp\n"
+        f"PDF: {pdf_url or 'noch nicht verfuegbar'}"
+    )
+    await _telegram_send_message(chat_id, message, reply_markup=_telegram_lead_shortcut_markup(chat_id, lead))
+    return {"ok": True, "status": "lead_offer_created", "leadId": lead.leadId, "offer": offer}
+
+
+async def _telegram_shortcut_send_offer(chat_id: str, lead: FinderLead, lang: str) -> dict[str, object]:
+    record = agent1_workflow_store.get(lead.leadId)
+    if not record:
+        record = await _run_agent1_offer_workflow(lead.leadId, start_call=False)
+    pdf_url = str(record.get("offerPdfUrl") or record.get("offerPdfLocalUrl") or f"/api/leads/{lead.leadId}/offer.pdf")
+    if pdf_url.startswith("/"):
+        pdf_url = f"{(_telegram_public_base_url() or '').rstrip()}{pdf_url}"
+    await _telegram_send_message(
+        chat_id,
+        f"Angebot fuer {lead.businessName}\n{pdf_url}\n\nDu kannst diesen Link direkt an den Lead weiterleiten.",
+        reply_markup=_telegram_lead_shortcut_markup(chat_id, lead),
+    )
+    return {"ok": True, "status": "lead_offer_sent_to_chat", "leadId": lead.leadId, "offerPdfUrl": pdf_url}
+
+
+async def _telegram_send_lead_card(chat_id: str, lead: FinderLead, lang: str) -> None:
+    text = _telegram_format_lead_card(lead, lang)
+    markup = _telegram_lead_shortcut_markup(chat_id, lead)
+    image_url = _telegram_absolute_asset_url(lead.roofImageUrl or lead.googlePlacePhotoUrl)
+    if image_url:
+        sent = await _telegram_send_photo(chat_id, image_url, text, reply_markup=markup)
+        if sent.get("ok"):
+            return
+    await _telegram_send_message(chat_id, text, reply_markup=markup)
+
+
+def _telegram_find_lead_for_command(command: str) -> FinderLead | None:
+    normalized = _telegram_normalize_lead_lookup_text(command)
+    if not normalized:
+        return None
+    if any(token in normalized for token in ("wie viele", "workflow", "qualifiz", "bereite", "starte", "rufe", "ruf ", "call ")):
+        return None
+    leads = _telegram_all_leads()
+    for lead in leads:
+        name = _telegram_normalize_lead_lookup_text(lead.businessName)
+        if normalized == name or normalized in name or name in normalized:
+            return lead
+    if normalized.startswith("lead "):
+        wanted = normalized.removeprefix("lead ").strip()
+        for lead in leads:
+            if wanted and wanted in _telegram_normalize_lead_lookup_text(lead.businessName):
+                return lead
+    return None
+
+
+def _telegram_normalize_lead_lookup_text(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+def _telegram_format_lead_card(lead: FinderLead, lang: str) -> str:
+    phone = lead.phone or "keine Telefonnummer"
+    website = lead.website or "keine Website"
+    image = lead.roofImageUrl or lead.googlePlacePhotoUrl or "kein Bild"
+    return (
+        f"Lead: {lead.businessName}\n"
+        f"ID: {lead.leadId}\n"
+        f"Typ: {lead.leadType.value}\n"
+        f"Kategorie: {lead.category}\n"
+        f"Adresse: {lead.address}\n"
+        f"Telefon: {phone}\n"
+        f"Website: {website}\n"
+        f"PV-Potenzial: {lead.solar.estimatedKwPeak:.1f} kWp / {lead.solar.yearlyEnergyKwh} kWh\n"
+        f"Entscheidung: {lead.solar.decision.value}\n"
+        f"Status: {lead.agent1Status.value}\n"
+        f"Bild: {image}\n\n"
+        f"Notiz: {lead.qualificationReason}"
+    )[:1000]
+
+
+def _telegram_lead_shortcut_markup(chat_id: str, lead: FinderLead) -> dict[str, object]:
+    token = _telegram_register_lead_shortcut(chat_id, lead.leadId)
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Anrufen", "callback_data": f"lead:call:{token}"},
+                {"text": "Angebot erstellen", "callback_data": f"lead:offer:{token}"},
+            ],
+            [
+                {"text": "Angebot abschicken", "callback_data": f"lead:send_offer:{token}"},
+                {"text": "Aktualisieren", "callback_data": f"lead:show:{token}"},
+            ],
+        ]
+    }
+
+
+def _telegram_register_lead_shortcut(chat_id: str, lead_id: str) -> str:
+    token = hashlib.sha1(lead_id.encode("utf-8")).hexdigest()[:12]
+    session = _telegram_session(chat_id)
+    shortcuts = session.get("leadShortcuts") if isinstance(session.get("leadShortcuts"), dict) else {}
+    shortcuts[token] = lead_id
+    session["leadShortcuts"] = shortcuts
+    _save_telegram_session(chat_id, session)
+    return token
+
+
+def _telegram_resolve_lead_shortcut(chat_id: str, token: str) -> str | None:
+    session = _telegram_session(chat_id)
+    shortcuts = session.get("leadShortcuts") if isinstance(session.get("leadShortcuts"), dict) else {}
+    value = shortcuts.get(token)
+    return str(value) if value else None
+
+
+def _telegram_absolute_asset_url(value: str | None) -> str | None:
+    if not value:
+        return None
+    if value.startswith("http://") or value.startswith("https://"):
+        return value
+    public_base = _telegram_public_base_url()
+    if not public_base:
+        return None
+    return f"{public_base.rstrip()}/{value.lstrip('/')}"
+
+
+def _telegram_call_payload_for_lead(lead: FinderLead) -> dict[str, object]:
+    return {
+        "leadId": lead.leadId,
+        "businessName": lead.businessName,
+        "source": lead.source.value,
+        "isManualLead": lead.source == BusinessLeadSource.MOCK,
+        "toNumber": lead.phone,
+        "requestedToNumber": lead.phone,
+        "address": lead.address,
+        "callMode": "warm",
+        "preferredLanguage": lead.preferredLanguage.value,
+    }
+
+
+def _telegram_split_control_todos(command: str) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", command).strip()
+    if not cleaned:
+        return []
+    cleaned = re.sub(
+        r"\s+und\s+((?:qualifiz|bereite|bereit|starte|ruf|rufe|call|finde|suche)\w*)\s+danach\s+",
+        r" || \1 ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    marked = re.sub(
+        r"\s+(?:und\s+)?(?:danach|anschliessend|anschließend|danach bitte|then|afterwards)\s+",
+        " || ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    marked = re.sub(
+        r"\s+und\s+((?:qualifiz|bereite|bereit|starte|ruf|rufe|call|finde|suche)\w*)\s+(?:danach|anschliessend|anschließend)\s+",
+        r" || \1 ",
+        marked,
+        flags=re.IGNORECASE,
+    )
+    marked = re.sub(
+        r"\s+und\s+(?=(?:qualifiz|bereite|bereit|starte|ruf|rufe|call|finde|suche)\b)",
+        " || ",
+        marked,
+        flags=re.IGNORECASE,
+    )
+    parts = [part.strip(" .") for part in marked.split("||") if part.strip(" .")]
+    return parts or [cleaned]
+
+
+def _telegram_todo_lines(
+    lang: str,
+    todos: list[str],
+    *,
+    active_index: int | None = None,
+    completed_count: int = 0,
+) -> list[str]:
+    title = "Todos:" if lang == "de" else "Todos:"
+    lines = [title]
+    for index, todo in enumerate(todos):
+        if index < completed_count:
+            marker = "[x]"
+        elif active_index == index:
+            marker = "[>]"
+        else:
+            marker = "[ ]"
+        lines.append(f"{marker} {index + 1}. {todo}")
+    return lines
+
+
+def _telegram_thought_text(lang: str, kind: str, value: object) -> str:
+    if lang == "de":
+        texts = {
+            "split": f"Ich zerlege den Befehl in {value} Todo(s).",
+            "route": f"Ich pruefe, welcher Agentenpfad fuer dieses Todo passt: {value}",
+            "light": "Dieses Todo braucht nur Planung, keinen kompletten Agentenlauf.",
+        }
+    else:
+        texts = {
+            "split": f"I am splitting the command into {value} todo(s).",
+            "route": f"I am checking the right agent path for this todo: {value}",
+            "light": "This todo only needs planning, not a full agent run.",
+        }
+    return texts.get(kind, str(value))
+
+
+def _telegram_final_todo_summary(lang: str, final_lines: list[str]) -> str:
+    header = "Fertig:" if lang == "de" else "Done:"
+    return "\n".join([header, *[f"- {line}" for line in final_lines]])
+
+
+def _telegram_parse_lead_action(todo: str) -> dict[str, object] | None:
+    normalized = todo.lower()
+    wants_start = any(token in normalized for token in ("starte", "start", "ruf", "rufe", "call", "anrufen"))
+    if "lead" not in normalized or not wants_start:
+        return None
+    if "morgen" in normalized and any(token in normalized for token in ("faellig", "fällig", "due")):
+        return {"type": "start_due", "scope": "all" if "alle" in normalized else "one", "due": "tomorrow"}
+    if "gestern" in normalized:
+        return {"type": "start_recent", "scope": "one", "when": "yesterday"}
+    name_match = re.search(r"\blead\s+(?:von\s+)?([A-Za-zÀ-ÖØ-öø-ÿ0-9][\wÀ-ÖØ-öø-ÿ .'-]{1,80})", todo, re.IGNORECASE)
+    if name_match:
+        name = re.sub(r"\b(?:an|starten|starte|rufen|anrufen|callen)\b.*$", "", name_match.group(1), flags=re.IGNORECASE).strip()
+        return {"type": "start_named", "scope": "one", "name": name}
+    return {"type": "start_next", "scope": "one"}
+
+
+def _telegram_select_leads_for_action(todo: str, action: dict[str, object]) -> list[FinderLead]:
+    leads = _telegram_all_leads()
+    action_type = str(action.get("type") or "")
+    if action_type == "start_named":
+        name = str(action.get("name") or "").lower()
+        scored = [
+            lead
+            for lead in leads
+            if name and (name in lead.businessName.lower() or lead.businessName.lower() in name)
+        ]
+        return scored
+    if action_type == "start_recent" and action.get("when") == "yesterday":
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date()
+        dated = [lead for lead in leads if _telegram_lead_date(lead) == yesterday]
+        return dated or leads[:1]
+    if action_type == "start_due" and action.get("due") == "tomorrow":
+        due = [lead for lead in leads if _telegram_lead_mentions_due(lead, "morgen", "tomorrow")]
+        return due
+    return leads[:1]
+
+
+def _telegram_all_leads() -> list[FinderLead]:
+    dashboard = _dashboard_with_ingested_leads(orchestrator_service.dashboard_summary())
+    return list(dashboard.leads)
+
+
+def _telegram_lead_date(lead: FinderLead) -> object:
+    for raw in _load_raw_ingested_leads():
+        if raw.get("leadId") == lead.leadId and raw.get("updatedAt"):
+            try:
+                return datetime.fromisoformat(str(raw["updatedAt"]).replace("Z", "+00:00")).date()
+            except ValueError:
+                return None
+    return None
+
+
+def _telegram_lead_mentions_due(lead: FinderLead, *tokens: str) -> bool:
+    haystack = f"{lead.businessName} {lead.category} {lead.qualificationReason}".lower()
+    return any(token.lower() in haystack for token in tokens)
+
+
+def _telegram_is_prepare_todo(todo: str) -> bool:
+    normalized = todo.lower()
+    return any(token in normalized for token in ("bereite", "bereit", "prepare")) and "lead" in normalized
+
+
+def _telegram_plan_needs_no_workflow(todo: str, plan: ManagerCommandPlan) -> bool:
+    normalized = todo.lower()
+    if any(token in normalized for token in ("qualifiz", "finde", "suche", "workflow", "wie viele", "wieviele")):
+        return False
+    return not any(task.action in {"finder", "agent2", "call_pipeline", "call_next_lead"} for task in plan.tasks)
+
+
+def _telegram_extract_city_from_todo(todo: str) -> str | None:
+    cleaned = todo.strip().rstrip("?.!,")
+    patterns = [
+        r"\b(?:aus|in|fuer|für)\s+([A-ZÄÖÜ][\wÄÖÜäöüß .-]{1,80})$",
+        r"\bleads?\s+(?:aus|in)\s+([A-ZÄÖÜ][\wÄÖÜäöüß .-]{1,80})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, cleaned, re.IGNORECASE)
+        if match:
+            city = re.sub(r"\s+(?:vorbereiten|qualifizieren|finden|suchen)$", "", match.group(1), flags=re.IGNORECASE).strip()
+            return city[:120] or None
+    return None
+
+
+def _telegram_task_progress_line(task_lines: list[str], active_index: int, *, active: bool) -> str:
+    prefix = "->" if active else "ok"
+    return "\n".join(
+        f"{prefix if index == active_index else '  '} {line}"
+        for index, line in enumerate(task_lines)
+    )
+
+
+def _telegram_status_line(lang: str, key: str, value: str) -> str:
+    labels = {
+        "de": {
+            "received": "Eingang",
+            "planned": "Manager-Plan",
+            "calling": "Call Agent",
+            "done": "Ergebnis",
+        },
+        "en": {
+            "received": "Received",
+            "planned": "Manager plan",
+            "calling": "Call Agent",
+            "done": "Result",
+        },
+    }
+    label = labels.get(lang, labels["de"]).get(key, key)
+    return f"{label}: {value}"
+
+
+def _telegram_format_progress(lang: str, command: str, lines: list[str]) -> str:
+    title = "SolarPingu Voice Control" if lang == "de" else "SolarPingu Voice Control"
+    body = "\n".join(line for line in lines if line)
+    return f"{title}\n\nCommand: {command[:240]}\n\n{body}"[:3900]
+
+
+def _telegram_message_has_voice(message: dict[str, object]) -> bool:
+    return bool(_telegram_voice_file_id(message))
+
+
+def _telegram_voice_file_id(message: dict[str, object]) -> str:
+    for key in ("voice", "audio"):
+        media = message.get(key)
+        if isinstance(media, dict) and media.get("file_id"):
+            return str(media["file_id"])
+    document = message.get("document")
+    if isinstance(document, dict) and str(document.get("mime_type") or "").startswith("audio/"):
+        return str(document.get("file_id") or "")
+    return ""
+
+
+async def _telegram_handle_voice_message(
+    chat_id: str,
+    message: dict[str, object],
+    user: dict[str, object] | None = None,
+    *,
+    force_voice_control: bool = False,
+) -> dict[str, object]:
+    session = _telegram_session(chat_id)
+    lang = _telegram_detect_language("", user or {}, session)
+    session["lang"] = lang
+    file_id = _telegram_voice_file_id(message)
+    if not file_id:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "unsupported_message"))
+        return {"ok": True, "ignored": "voice_without_file"}
+
+    await _telegram_send_message(chat_id, _telegram_text(lang, "voice_received"))
+    if not settings.speechmatics_api_key:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "voice_not_configured"))
+        _save_telegram_session(chat_id, session)
+        return {"ok": True, "status": "voice_not_configured"}
+
+    try:
+        transcript = (await _telegram_transcribe_voice(file_id, lang)).strip()
+    except Exception as exc:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "voice_failed"))
+        _save_telegram_session(chat_id, session)
+        return {"ok": False, "status": "voice_transcription_failed", "error": str(exc)}
+
+    if not transcript:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "voice_failed"))
+        _save_telegram_session(chat_id, session)
+        return {"ok": False, "status": "voice_transcription_empty"}
+
+    await _telegram_send_message(chat_id, f"{_telegram_text(lang, 'transcript_prefix')} {transcript}")
+    if force_voice_control:
+        session.update({"mode": "voice_control", "currentStep": "command"})
+        _save_telegram_session(chat_id, session)
+        return await _telegram_voice_control_step(chat_id, session, transcript, lang)
+    if session.get("mode") == "intake":
+        return await _telegram_formula_step(chat_id, session, transcript)
+    if session.get("mode") == "messenger":
+        return await _telegram_messenger_step(chat_id, session, transcript)
+
+    session.update({"mode": "voice_control", "currentStep": "command"})
+    _save_telegram_session(chat_id, session)
+    return await _telegram_voice_control_step(chat_id, session, transcript, lang)
+
+
+async def _telegram_transcribe_voice(file_id: str, lang: str) -> str:
+    bot_token = telegram_bot_token_context.get() or settings.telegram_bot_token
+    if not bot_token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
+    if not settings.speechmatics_api_key:
+        raise RuntimeError("SPEECHMATICS_API_KEY is not configured")
+
+    file_payload = await _telegram_api_request("getFile", {"file_id": file_id})
+    result = file_payload.get("result") if isinstance(file_payload.get("result"), dict) else {}
+    file_path = str(result.get("file_path") or "")
+    if not file_path:
+        raise RuntimeError("Telegram did not return a file path")
+
+    file_url = f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        response = await client.get(file_url)
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Telegram file download failed: {response.text[:300]}")
+    filename = Path(file_path).name or "telegram-voice.ogg"
+    return await _speechmatics_transcribe_bytes(response.content, filename, lang)
+
+
+async def _speechmatics_transcribe_bytes(audio: bytes, filename: str, lang: str) -> str:
+    if not settings.speechmatics_api_key:
+        raise RuntimeError("SPEECHMATICS_API_KEY is not configured")
+    batch_url = settings.speechmatics_batch_url.rstrip("/")
+    speechmatics_language = lang if lang in {"de", "en", "it", "es"} else "en"
+    config = {
+        "type": "transcription",
+        "transcription_config": {
+            "language": speechmatics_language,
+            "operating_point": "enhanced",
+        },
+    }
+    headers = {"Authorization": f"Bearer {settings.speechmatics_api_key}"}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(45.0)) as client:
+        create_response = await client.post(
+            batch_url,
+            headers=headers,
+            data={"config": json.dumps(config)},
+            files={"data_file": (filename, audio, "application/octet-stream")},
+        )
+        if create_response.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"Speechmatics job creation failed: {create_response.text[:300]}")
+        create_payload = create_response.json()
+        create_job = create_payload.get("job") if isinstance(create_payload.get("job"), dict) else {}
+        job_id = str(create_payload.get("id") or create_job.get("id") or "")
+        if not job_id:
+            raise RuntimeError("Speechmatics did not return a job id")
+
+        for _ in range(20):
+            await asyncio.sleep(1)
+            transcript_response = await client.get(f"{batch_url}/{job_id}/transcript?format=txt", headers=headers)
+            if transcript_response.status_code == 200 and transcript_response.text.strip():
+                return transcript_response.text.strip()
+            job_response = await client.get(f"{batch_url}/{job_id}", headers=headers)
+            if job_response.status_code < 400:
+                job_payload = job_response.json()
+                job = job_payload.get("job") if isinstance(job_payload.get("job"), dict) else job_payload
+                status = str(job.get("status") or "").lower() if isinstance(job, dict) else ""
+                if status in {"rejected", "failed"}:
+                    raise RuntimeError(f"Speechmatics job failed with status {status}")
+    raise RuntimeError("Speechmatics transcript was not ready in time")
+
+
+async def _telegram_send_message(
+    chat_id: str,
+    text: str,
+    reply_markup: dict[str, object] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return await _telegram_api_request("sendMessage", payload, raise_for_missing_token=False)
+
+
+async def _telegram_send_photo(
+    chat_id: str,
+    photo_url: str,
+    caption: str,
+    reply_markup: dict[str, object] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "chat_id": chat_id,
+        "photo": photo_url,
+        "caption": caption[:1000],
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    try:
+        return await _telegram_api_request("sendPhoto", payload, raise_for_missing_token=False)
+    except HTTPException:
+        return {"ok": False}
+
+
+async def _telegram_edit_message(chat_id: str, message_id: int, text: str) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+    }
+    try:
+        return await _telegram_api_request("editMessageText", payload, raise_for_missing_token=False)
+    except HTTPException as exc:
+        detail = str(exc.detail)
+        if "message is not modified" in detail.lower():
+            return {"ok": True, "unchanged": True}
+        return await _telegram_send_message(chat_id, text)
+
+
+async def _telegram_delete_message(chat_id: str, message_id: int) -> dict[str, object]:
+    payload: dict[str, object] = {"chat_id": chat_id, "message_id": message_id}
+    try:
+        return await _telegram_api_request("deleteMessage", payload, raise_for_missing_token=False)
+    except HTTPException:
+        return {"ok": False}
+
+
+def _telegram_find_lead(lead_id: str) -> FinderLead | None:
+    for lead in _load_ingested_leads() + list(orchestrator_service.dashboard_summary().leads):
+        if lead.leadId == lead_id:
+            return lead
+    return None
+
+
+def _telegram_session(chat_id: str) -> dict[str, object]:
+    sessions = _load_telegram_sessions()
+    session = sessions.get(chat_id, {})
+    if not isinstance(session, dict):
+        session = {}
+    session.setdefault("lang", "de")
+    session.setdefault("mode", "none")
+    session.setdefault("currentStep", "none")
+    session.setdefault("data", {})
+    return session
+
+
+def _save_telegram_session(chat_id: str, session: dict[str, object]) -> None:
+    sessions = _load_telegram_sessions()
+    sessions[chat_id] = {**session, "updatedAt": datetime.now(timezone.utc).isoformat()}
+    try:
+        telegram_sessions_path.parent.mkdir(parents=True, exist_ok=True)
+        telegram_sessions_path.write_text(
+            json.dumps({"sessions": sessions}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        print(f"Could not save Telegram session: {exc}")
+
+
+def _load_telegram_sessions() -> dict[str, dict[str, object]]:
+    try:
+        payload = json.loads(telegram_sessions_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        print(f"Could not load Telegram sessions: {exc}")
+        return {}
+    sessions = payload.get("sessions", payload)
+    return sessions if isinstance(sessions, dict) else {}
+
+
+def _telegram_standard_formula_data() -> dict[str, object]:
+    return {
+        "name": "Anna Becker",
+        "phone": "+4915112345678",
+        "address": "Am Schnittelberg 14, 65812 Bad Soden am Taunus",
+        "leadType": "B2C",
+        "ownership": "owner",
+        "batteryInterest": "yes",
+        "preferredContact": "telegram",
+    }
+
+
+def _telegram_language_keyboard() -> dict[str, object]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Deutsch", "callback_data": "lang_de"},
+                {"text": "Italiano", "callback_data": "lang_it"},
+            ],
+            [
+                {"text": "English", "callback_data": "lang_en"},
+                {"text": "Español", "callback_data": "lang_es"},
+            ]
+        ]
+    }
+
+
+def _telegram_normalize_lang(value: object) -> str:
+    lang = str(value or "").lower().split("-")[0].split("_")[0]
+    return lang if lang in {"de", "en", "it", "es"} else "de"
+
+
+def _telegram_language_from_text(text: str) -> str | None:
+    value = text.strip().lower()
+    aliases = {
+        "de": {"de", "deutsch", "german", "tedesco", "aleman", "alemán"},
+        "it": {"it", "italiano", "italienisch", "italian"},
+        "en": {"en", "english", "englisch", "inglese", "ingles", "inglés"},
+        "es": {"es", "spanisch", "spanish", "espanol", "español", "spagnolo"},
+    }
+    for lang, names in aliases.items():
+        if value in names:
+            return lang
+    return None
+
+
+def _telegram_question_markup(lang: str, step: str) -> dict[str, object] | None:
+    labels = {
+        "de": {
+            "leadType": [("Privater Haushalt", "B2C"), ("Unternehmen", "B2B")],
+            "ownership": [("Eigentuemer", "owner"), ("Mieter", "tenant"), ("Unklar", "unknown")],
+            "batteryInterest": [("Ja", "yes"), ("Nein", "no"), ("Noch offen", "unknown")],
+            "preferredContact": [("Telefon", "phone"), ("Telegram", "telegram"), ("E-Mail", "email")],
+        },
+        "en": {
+            "leadType": [("Private home", "B2C"), ("Business", "B2B")],
+            "ownership": [("Owner", "owner"), ("Tenant", "tenant"), ("Unsure", "unknown")],
+            "batteryInterest": [("Yes", "yes"), ("No", "no"), ("Not sure", "unknown")],
+            "preferredContact": [("Phone", "phone"), ("Telegram", "telegram"), ("Email", "email")],
+        },
+        "it": {
+            "leadType": [("Casa privata", "B2C"), ("Azienda", "B2B")],
+            "ownership": [("Proprietario", "owner"), ("Inquilino", "tenant"), ("Non so", "unknown")],
+            "batteryInterest": [("Si", "yes"), ("No", "no"), ("Non so", "unknown")],
+            "preferredContact": [("Telefono", "phone"), ("Telegram", "telegram"), ("Email", "email")],
+        },
+        "es": {
+            "leadType": [("Vivienda privada", "B2C"), ("Empresa", "B2B")],
+            "ownership": [("Propietario", "owner"), ("Inquilino", "tenant"), ("No lo se", "unknown")],
+            "batteryInterest": [("Si", "yes"), ("No", "no"), ("No lo se", "unknown")],
+            "preferredContact": [("Telefono", "phone"), ("Telegram", "telegram"), ("Email", "email")],
+        },
+    }
+    options = labels.get(lang, labels["de"]).get(step)
+    if not options:
+        return None
+    return {
+        "inline_keyboard": [
+            [{"text": label, "callback_data": f"answer:{step}:{value}"} for label, value in options]
+        ]
+    }
+
+
+def _telegram_detect_language(
+    text: str,
+    user: dict[str, object],
+    session: dict[str, object] | None = None,
+) -> str:
+    normalized = f" {text.lower()} "
+    german_markers = (
+        " ich ",
+        " bitte ",
+        " deutsch ",
+        " danke ",
+        " solarziel ",
+        " adresse ",
+        " telefon ",
+        " speicher ",
+        " wÃ¤rme",
+        " haus ",
+        " strom",
+        " fÃ¼r ",
+        " Ã¤",
+        " Ã¶",
+        " Ã¼",
+        " ÃŸ",
+    )
+    english_markers = (
+        " english ",
+        " hello ",
+        " hi ",
+        " please ",
+        " thanks ",
+        " address ",
+        " phone ",
+        " solar ",
+        " roof ",
+        " homeowner ",
+        " business ",
+    )
+    italian_markers = (
+        " italiano ",
+        " ciao ",
+        " grazie ",
+        " indirizzo ",
+        " telefono ",
+        " azienda ",
+        " casa ",
+        " batteria ",
+    )
+    spanish_markers = (
+        " español ",
+        " espanol ",
+        " hola ",
+        " gracias ",
+        " direccion ",
+        " dirección ",
+        " telefono ",
+        " teléfono ",
+        " empresa ",
+        " bateria ",
+        " batería ",
+    )
+    if any(marker in normalized for marker in german_markers):
+        return "de"
+    if any(marker in normalized for marker in english_markers):
+        return "en"
+    if any(marker in normalized for marker in italian_markers):
+        return "it"
+    if any(marker in normalized for marker in spanish_markers):
+        return "es"
+    session_lang = str((session or {}).get("lang") or "")
+    if (session or {}).get("mode") not in {None, "none"} and session_lang in {"de", "en", "it", "es"}:
+        return session_lang
+    language_code = str(user.get("language_code") or "").lower()
+    profile_lang = _telegram_normalize_lang(language_code)
+    if language_code and profile_lang in {"de", "en", "it", "es"}:
+        return profile_lang
+    if session_lang in {"de", "en", "it", "es"}:
+        return session_lang
+    return "de"
+
+
+def _telegram_new_intake_session(lang: str) -> dict[str, object]:
+    return {
+        "lang": _telegram_normalize_lang(lang),
+        "mode": "intake",
+        "currentStep": "name",
+        "data": {},
+        "inputTypes": ["text", "voice"],
+    }
+
+
+def _telegram_language_selection_session(lang: str) -> dict[str, object]:
+    return {
+        "lang": _telegram_normalize_lang(lang),
+        "mode": "language",
+        "currentStep": "language",
+        "data": {},
+        "inputTypes": ["text", "voice"],
+    }
+
+
+def _telegram_resume_prompt(session: dict[str, object], lang: str) -> str:
+    if session.get("mode") == "intake":
+        return _telegram_question(lang, str(session.get("currentStep") or "name"))
+    if session.get("mode") == "messenger":
+        return _telegram_text(lang, "messenger_intro")
+    return _telegram_text(lang, "idle")
+
+
+def _telegram_intake_flow() -> dict[str, tuple[str, str]]:
+    return {
+        "name": ("name", "phone"),
+        "phone": ("phone", "address"),
+        "address": ("address", "leadType"),
+        "leadType": ("leadType", "ownership"),
+        "ownership": ("ownership", "batteryInterest"),
+        "batteryInterest": ("batteryInterest", "preferredContact"),
+        "preferredContact": ("preferredContact", "done"),
+    }
+
+
+def _telegram_normalize_answer(field: str, text: str) -> str:
+    value = re.sub(r"\s+", " ", text).strip()
+    normalized = value.lower()
+    if field == "leadType":
+        if normalized in {"b2b", "business", "unternehmen", "azienda", "empresa"}:
+            return "B2B"
+        return "B2C"
+    if field == "ownership":
+        if normalized in {"owner", "eigentuemer", "eigentümer", "proprietario", "propietario", "yes", "ja"}:
+            return "owner"
+        if normalized in {"tenant", "mieter", "inquilino"}:
+            return "tenant"
+        return value
+    if field == "batteryInterest":
+        if normalized in {"yes", "ja", "si", "sí", "speicher", "battery"}:
+            return "Ja"
+        if normalized in {"no", "nein"}:
+            return "Nein"
+        return "Offen" if normalized in {"unknown", "unklar", "offen", "not sure"} else value
+    if field == "preferredContact":
+        if normalized in {"phone", "telefon", "telefono", "teléfono"}:
+            return "phone"
+        if normalized in {"mail", "email", "e-mail"}:
+            return "email"
+        if normalized == "telegram":
+            return "telegram"
+    return value
+
+
+def _telegram_lead_category(data: dict[str, object], lead_type: LeadType) -> str:
+    return "Residential solar" if lead_type == LeadType.B2C else "Commercial solar"
+
+
+def _telegram_qualification_reason(data: dict[str, object]) -> str:
+    labels = {
+        "leadType": "Leadtyp",
+        "ownership": "Eigentum",
+        "batteryInterest": "Speicher",
+        "preferredContact": "Kontakt",
+    }
+    parts = [
+        f"{label}: {str(data.get(field) or '').strip()}"
+        for field, label in labels.items()
+        if str(data.get(field) or "").strip()
+    ]
+    return "; ".join(parts)[:300] if parts else "Telegram customer intake"
+
+
+def _telegram_question(lang: str, step: str) -> str:
+    questions = {
+        "de": {
+            "name": "1. Wie lautet dein vollstaendiger Name?",
+            "email": "2. Wie lautet deine E-Mail-Adresse?",
+            "phone": "2. Wie lautet deine Telefonnummer?",
+            "address": "3. Wie lautet die Adresse des Objekts?",
+            "leadType": "4. Geht es um einen privaten Haushalt oder ein Unternehmen?",
+            "ownership": "5. Bist du Eigentuemer oder entscheidungsberechtigt?",
+            "batteryInterest": "6. Ist ein Batteriespeicher interessant?",
+            "preferredContact": "7. Wie sollen wir dich am liebsten kontaktieren?",
+        },
+        "en": {
+            "name": "1. What is your full name?",
+            "phone": "2. What is your phone number?",
+            "address": "3. What is the property address?",
+            "leadType": "4. Is this for a private home or a business?",
+            "ownership": "5. Are you the owner or decision maker?",
+            "batteryInterest": "6. Are you interested in battery storage?",
+            "preferredContact": "7. How should we contact you?",
+        },
+        "it": {
+            "name": "1. Qual e il tuo nome completo?",
+            "phone": "2. Qual e il tuo numero di telefono?",
+            "address": "3. Qual e l'indirizzo dell'immobile?",
+            "leadType": "4. E per una casa privata o per un'azienda?",
+            "ownership": "5. Sei proprietario o decisore?",
+            "batteryInterest": "6. Ti interessa una batteria?",
+            "preferredContact": "7. Come preferisci essere contattato?",
+        },
+        "es": {
+            "name": "1. Cual es tu nombre completo?",
+            "phone": "2. Cual es tu numero de telefono?",
+            "address": "3. Cual es la direccion del inmueble?",
+            "leadType": "4. Es para una vivienda privada o una empresa?",
+            "ownership": "5. Eres propietario o decisor?",
+            "batteryInterest": "6. Te interesa una bateria?",
+            "preferredContact": "7. Como prefieres que te contactemos?",
+        },
+    }
+    return questions.get(lang, questions["de"]).get(step, questions["de"]["name"])
+
+
+def _telegram_text(lang: str, key: str) -> str:
+    texts = {
+        "de": {
+            "help": "Hey! Tippe /new oder /formula, dann sammle ich deine Solardaten. Danach startet /finalize direkt den Telegram-Angebotschat.",
+            "choose_language": "Bitte waehle zuerst die Sprache.",
+            "voice_hint": "Du kannst jede Antwort als Text oder als Sprachnachricht senden. Sprachnachrichten werden mit Speechmatics transkribiert.",
+            "welcome": "Super, lass uns mit der Solar-Analyse starten! Bitte beantworte die folgenden Fragen.",
+            "language_set": "Sprache ist auf Deutsch gesetzt.",
+            "welcome_formula": "Super, lass uns mit der Solar-Analyse starten! Bitte beantworte die folgenden Fragen.",
+            "formula_start": "Super, lass uns mit der Solar-Analyse starten! Bitte beantworte die folgenden Fragen.",
+            "formula_done": "Vielen Dank! Alle Basisdaten wurden erfasst. Tippe /finalize, dann starte ich direkt den Angebots-Chat hier in Telegram.",
+            "intake_done": "Vielen Dank! Alle Basisdaten wurden erfasst. Tippe /finalize, dann starte ich direkt den Angebots-Chat hier in Telegram.",
+            "missing_formula": "Bitte zuerst /new vollstaendig ausfuellen. Danach startet /finalize direkt den Telegram-Chat.",
+            "finalized": "Lead ist im Solar Lead Hub angelegt.",
+            "messenger_intro": "Wir machen jetzt hier per Telegram weiter. Frag mich zu Kosten, Speicher, Dachpotenzial oder Terminen.",
+            "lead_not_found": "Ich finde diesen Lead im aktuellen Hub noch nicht.",
+            "idle": "Ich bin bereit. Tippe /new fuer einen neuen Lead oder /start <leadId> fuer einen bestehenden Lead.",
+            "unsupported_message": "Damit kann ich noch nicht arbeiten. Sende bitte Text oder eine Sprachnachricht.",
+            "voice_received": "Sprachnachricht erhalten. Ich transkribiere sie kurz.",
+            "voice_not_configured": "Sprachnachrichten sind vorbereitet, aber SPEECHMATICS_API_KEY ist noch nicht gesetzt. Bitte antworte solange per Text.",
+            "voice_failed": "Ich konnte die Sprachnachricht nicht sicher transkribieren. Bitte sende die Antwort noch einmal als Text.",
+            "transcript_prefix": "Verstanden:",
+            "text_instruction": "Alles klar, tippe die Antwort einfach hier in den Chat.",
+            "voice_instruction": "Alles klar, nimm jetzt eine Sprachnachricht auf und sende sie hier.",
+            "voice_control_ready": "Voice Control ist bereit. Sende einen Befehl wie: Wie viele Leads gibt es in Frankfurt? Oder: Starte den Solar Lead Workflow in Mainz.",
+        },
+        "en": {
+            "help": "Hey! Type /new or /formula and I will collect the solar data. After that, /finalize starts the Telegram quote chat.",
+            "choose_language": "Please choose the language first.",
+            "voice_hint": "You can answer each question by text or voice message. Voice messages are transcribed with Speechmatics.",
+            "welcome": "Great, let's start with the solar analysis! Please answer the following questions.",
+            "language_set": "Language is set to English.",
+            "welcome_formula": "Great, let's start with the solar analysis! Please answer the following questions.",
+            "formula_start": "Great, let's start with the solar analysis! Please answer the following questions.",
+            "formula_done": "Thank you! All basic data has been collected. Type /finalize to start the quote chat here in Telegram.",
+            "intake_done": "Thank you! All basic data has been collected. Type /finalize to start the quote chat here in Telegram.",
+            "missing_formula": "Please complete /new first. After that, /finalize starts the Telegram chat directly.",
+            "finalized": "Lead has been added to Solar Lead Hub.",
+            "messenger_intro": "We will continue here in Telegram. Ask me about costs, storage, roof potential, or appointments.",
+            "lead_not_found": "I cannot find this lead in the current hub yet.",
+            "idle": "I am ready. Type /new for a new lead or /start <leadId> for an existing lead.",
+            "unsupported_message": "I cannot process that yet. Please send text or a voice message.",
+            "voice_received": "Voice message received. I am transcribing it now.",
+            "voice_not_configured": "Voice messages are wired, but SPEECHMATICS_API_KEY is not configured yet. Please answer by text for now.",
+            "voice_failed": "I could not transcribe the voice message reliably. Please send that answer again as text.",
+            "transcript_prefix": "Understood:",
+            "text_instruction": "Got it, type the answer here in the chat.",
+            "voice_instruction": "Got it, record a voice message now and send it here.",
+            "voice_control_ready": "Voice Control is ready. Send a command like: How many leads are there in Frankfurt? Or: Start the solar lead workflow in Mainz.",
+        },
+        "it": {
+            "help": "SolarPingu Telegram Agent. /new raccoglie i dati essenziali del lead, /finalize lo salva nell'hub, /language cambia lingua. Le risposte libere possono essere testo o voce.",
+            "choose_language": "Scegli prima la lingua. Poi puoi rispondere subito con testo o messaggio vocale.",
+            "voice_hint": "Puoi rispondere a ogni domanda con testo o messaggio vocale. I messaggi vocali vengono trascritti con Speechmatics.",
+            "welcome": "Ciao, raccolgo solo i dati essenziali del lead. Puoi inviare ogni risposta libera come testo o messaggio vocale.",
+            "welcome_formula": "Great, let's start with the solar analysis! Please answer the following questions.",
+            "language_set": "Lingua impostata su italiano.",
+            "formula_start": "Raccolgo le informazioni principali per il lead solare.",
+            "formula_done": "Grazie. Scrivi /finalize e salvero il lead nell'hub.",
+            "intake_done": "Grazie, ho tutti i dati. Scrivi /finalize e salvero il lead nell'hub.",
+            "missing_formula": "Mancano ancora dati obbligatori. Avvia /new o aggiungi nome, telefono e indirizzo.",
+            "finalized": "Lead salvato nel Solar Lead Hub.",
+            "messenger_intro": "Continuiamo qui su Telegram. Chiedimi di costi, batteria, potenziale del tetto o appuntamenti.",
+            "lead_not_found": "Non trovo ancora questo lead nell'hub attuale.",
+            "idle": "Sono pronto. Scrivi /new per un nuovo lead o /start <leadId> per un lead esistente.",
+            "unsupported_message": "Non posso ancora elaborarlo. Invia testo o un messaggio vocale.",
+            "voice_received": "Messaggio vocale ricevuto. Lo trascrivo subito.",
+            "voice_not_configured": "I messaggi vocali sono predisposti, ma SPEECHMATICS_API_KEY non e configurato. Per ora rispondi via testo.",
+            "voice_failed": "Non sono riuscito a trascrivere il messaggio vocale. Invia di nuovo la risposta come testo.",
+            "transcript_prefix": "Capito:",
+            "text_instruction": "Va bene, scrivi la risposta qui in chat.",
+            "voice_instruction": "Va bene, registra ora un messaggio vocale e invialo qui.",
+            "voice_control_ready": "Voice Control e pronto. Invia un comando come: Quanti lead ci sono a Francoforte?",
+        },
+        "es": {
+            "help": "SolarPingu Telegram Agent. /new recoge los datos esenciales del lead, /finalize lo guarda en el hub, /language cambia el idioma. Las respuestas libres pueden ser texto o voz.",
+            "choose_language": "Primero elige el idioma. Después puedes responder directamente por texto o mensaje de voz.",
+            "voice_hint": "Puedes responder cada pregunta por texto o mensaje de voz. Los mensajes de voz se transcriben con Speechmatics.",
+            "welcome": "Hola, solo recopilo los datos esenciales del lead. Puedes enviar cada respuesta libre como texto o mensaje de voz.",
+            "welcome_formula": "Great, let's start with the solar analysis! Please answer the following questions.",
+            "language_set": "Idioma configurado en español.",
+            "formula_start": "Recojo los datos principales para el lead solar.",
+            "formula_done": "Gracias. Escribe /finalize y guardaré el lead en el hub.",
+            "intake_done": "Gracias, ya tengo todos los datos. Escribe /finalize y guardaré el lead en el hub.",
+            "missing_formula": "Faltan datos obligatorios. Inicia /new o añade nombre, teléfono y dirección.",
+            "finalized": "Lead guardado en Solar Lead Hub.",
+            "messenger_intro": "Seguimos aquí por Telegram. Pregúntame sobre costes, batería, potencial del tejado o citas.",
+            "lead_not_found": "Todavía no encuentro este lead en el hub actual.",
+            "idle": "Estoy listo. Escribe /new para un nuevo lead o /start <leadId> para uno existente.",
+            "unsupported_message": "Todavía no puedo procesar eso. Envía texto o un mensaje de voz.",
+            "voice_received": "Mensaje de voz recibido. Lo transcribo ahora.",
+            "voice_not_configured": "Los mensajes de voz están preparados, pero SPEECHMATICS_API_KEY no está configurado. Por ahora responde por texto.",
+            "voice_failed": "No pude transcribir el mensaje de voz con seguridad. Envía la respuesta otra vez como texto.",
+            "transcript_prefix": "Entendido:",
+            "text_instruction": "Perfecto, escribe la respuesta aquí en el chat.",
+            "voice_instruction": "Perfecto, graba ahora un mensaje de voz y envíalo aquí.",
+            "voice_control_ready": "Voice Control está listo. Envía un comando como: ¿Cuántos leads hay en Frankfurt?",
+        },
+    }
+    return texts.get(lang, texts["de"]).get(key, key)
+
+
 def _normalize_call_mode(value: object) -> str:
     return "warm" if str(value or "").lower() == "warm" else "cold"
 
@@ -732,6 +2537,17 @@ def _load_ingested_leads() -> list[FinderLead]:
         except Exception as exc:
             print(f"Could not parse ingested lead: {exc}")
     return leads
+
+
+def _load_raw_ingested_leads() -> list[dict[str, object]]:
+    try:
+        payload = json.loads(ingested_leads_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return []
+    raw_leads = payload.get("leads", [])
+    return [item for item in raw_leads if isinstance(item, dict)] if isinstance(raw_leads, list) else []
 
 
 def _finder_lead_from_normalized_lead(
@@ -1191,7 +3007,7 @@ def _is_hard_opt_out(normalized: str) -> bool:
             "rufen sie nicht",
             "nicht mehr anrufen",
             "loeschen",
-            "löschen",
+            "lÃ¶schen",
         ]
     )
 
@@ -1222,9 +3038,9 @@ def _is_positive_response(normalized: str) -> bool:
 def _objection_reason(normalized: str) -> str:
     if any(token in normalized for token in ["cost", "price", "expensive", "budget", "kosten", "preis", "teuer"]):
         return "cost"
-    if any(token in normalized for token in ["time", "timing", "busy", "later", "zeit", "spaeter", "später", "gerade nicht"]):
+    if any(token in normalized for token in ["time", "timing", "busy", "later", "zeit", "spaeter", "spÃ¤ter", "gerade nicht"]):
         return "timing"
-    if any(token in normalized for token in ["roof", "space", "shade", "dach", "flaeche", "fläche", "schatten"]):
+    if any(token in normalized for token in ["roof", "space", "shade", "dach", "flaeche", "flÃ¤che", "schatten"]):
         return "roof"
     if any(token in normalized for token in ["already", "have solar", "installed", "schon solar", "bereits", "haben solar"]):
         return "already_solar"
