@@ -774,16 +774,19 @@ def test_telegram_control_detects_named_and_due_lead_actions() -> None:
         "type": "start_named",
         "scope": "one",
         "name": "Alessandro",
+        "intent": "agent1_offer",
     }
     assert main._telegram_parse_lead_action("rufe den lead von gestern an") == {
         "type": "start_recent",
         "scope": "one",
         "when": "yesterday",
+        "intent": "call",
     }
     assert main._telegram_parse_lead_action("starte alle Leads die morgen faellig sind") == {
         "type": "start_due",
         "scope": "all",
         "due": "tomorrow",
+        "intent": "agent1_offer",
     }
 
 

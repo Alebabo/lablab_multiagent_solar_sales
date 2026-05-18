@@ -943,6 +943,10 @@ async def _handle_telegram_update(
 
 async def _telegram_handle_callback(chat_id: str, callback_data: str) -> dict[str, object]:
     session = _telegram_session(chat_id)
+    if session.get("killSwitch"):
+        lang = str(session.get("lang") or "de")
+        await _telegram_send_message(chat_id, _telegram_text(lang, "kill_switch_idle"))
+        return {"ok": True, "ignored": "kill_switch_active"}
     if callback_data.startswith("lang_"):
         selected_lang = _telegram_normalize_lang(callback_data.removeprefix("lang_"))
         if selected_lang not in {"de", "en", "it", "es"}:
@@ -993,19 +997,27 @@ async def _telegram_handle_message(
     command_parts = text.split(maxsplit=1) if text.startswith("/") else []
     command = command_parts[0].lower() if command_parts else ""
     command_arg = command_parts[1].strip() if len(command_parts) > 1 else ""
+    restart_commands = {"/start", "/new", "/formula", "/voice", "/manager", "/language", "/help"}
+
+    if _telegram_is_kill_switch(text):
+        return await _telegram_kill_switch(chat_id, session, lang)
+    if session.get("killSwitch") and command not in restart_commands:
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "kill_switch_idle"))
+        return {"ok": True, "status": "kill_switch_active"}
 
     if force_voice_control and command == "/start":
-        session.update({"mode": "voice_control", "currentStep": "command"})
+        session.update({"mode": "voice_control", "currentStep": "command", "killSwitch": False})
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "voice_control_ready"))
         return {"ok": True, "status": "voice_control_ready", "lang": lang}
     if force_voice_control and command not in {"/help", "/language"}:
-        session.update({"mode": "voice_control", "currentStep": "command"})
+        session.update({"mode": "voice_control", "currentStep": "command", "killSwitch": False})
         _save_telegram_session(chat_id, session)
         return await _telegram_voice_control_step(chat_id, session, command_arg or text, lang)
 
     if command in {"/voice", "/manager"}:
-        session.update({"mode": "voice_control", "currentStep": "command"})
+        session.update({"mode": "voice_control", "currentStep": "command", "killSwitch": False})
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "voice_control_ready"))
         if command_arg:
@@ -1027,6 +1039,8 @@ async def _telegram_handle_message(
         await _telegram_send_message(chat_id, _telegram_text(lang, "help"), reply_markup=_telegram_language_keyboard())
         return {"ok": True, "status": "help_sent", "lang": lang}
     if command == "/language":
+        session.update({"mode": "none", "currentStep": "none", "killSwitch": False})
+        _save_telegram_session(chat_id, session)
         await _telegram_send_message(
             chat_id,
             "Language / Sprache:",
@@ -1205,6 +1219,28 @@ async def _telegram_messenger_step(
     _save_telegram_session(chat_id, session)
     await _telegram_send_message(chat_id, response)
     return {"ok": True, "status": "messenger_replied", "leadId": lead.leadId}
+
+
+async def _telegram_kill_switch(chat_id: str, session: dict[str, object], lang: str) -> dict[str, object]:
+    stopped = {
+        "lang": lang,
+        "mode": "none",
+        "currentStep": "none",
+        "data": {},
+        "turns": [],
+        "leadId": "",
+        "leadShortcuts": {},
+        "killSwitch": True,
+        "stoppedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    _save_telegram_session(chat_id, stopped)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "kill_switch_done"))
+    return {"ok": True, "status": "kill_switch_activated"}
+
+
+def _telegram_is_kill_switch(text: str) -> bool:
+    normalized = re.sub(r"[.!?\s]+", "", text.strip().lower())
+    return normalized in {"stopp", "stop"}
 
 
 class _TelegramProgressMessage:
@@ -1453,6 +1489,17 @@ async def _telegram_execute_lead_action(
     if lead_action.get("scope") != "all":
         leads = leads[:1]
     results: list[dict[str, object]] = []
+    if lead_action.get("intent") == "agent1_offer":
+        for lead in leads:
+            results.append(await _telegram_start_agent1_offer_for_lead(progress.chat_id, lead, lang, progress, todo))
+        names = ", ".join(lead.businessName for lead in leads)
+        summary = (
+            f"Agent gestartet und PDF geschickt: {names}"
+            if len(leads) == 1
+            else f"Agent gestartet und PDFs geschickt fuer {len(leads)} Leads: {names}"
+        )
+        return {"status": "lead_agent1_offer_sent", "summary": summary, "leads": [lead.leadId for lead in leads], "offers": results}
+
     for lead in leads:
         await progress.update(
             _telegram_format_progress(
@@ -1470,6 +1517,42 @@ async def _telegram_execute_lead_action(
         else f"{len(leads)} Leads gestartet: {names}"
     )
     return {"status": "lead_action_started", "summary": summary, "leads": [lead.leadId for lead in leads], "calls": results}
+
+
+async def _telegram_start_agent1_offer_for_lead(
+    chat_id: str,
+    lead: FinderLead,
+    lang: str,
+    progress: _TelegramProgressMessage,
+    todo: str,
+) -> dict[str, object]:
+    await progress.update(
+        _telegram_format_progress(
+            lang,
+            todo,
+            [f"[>] Agent 1 wertet {lead.businessName} aus und erstellt das PDF."],
+        )
+    )
+    record = await _run_agent1_offer_workflow(lead.leadId, start_call=False)
+    offer = record.get("offer") if isinstance(record.get("offer"), dict) else {}
+    pdf_url = _telegram_offer_pdf_url(lead, record)
+    package_name = offer.get("packageName") or "SolarPingu PV Paket"
+    system_size = offer.get("systemSizeKwp") or lead.solar.estimatedKwPeak
+    caption = (
+        f"Auswertung fertig: {lead.businessName}\n"
+        f"Paket: {package_name}\n"
+        f"Groesse: {system_size} kWp"
+    )
+    sent = await _telegram_send_document_url(chat_id, pdf_url, caption)
+    if not sent.get("ok"):
+        await _telegram_send_message(
+            chat_id,
+            f"{caption}\nPDF: {pdf_url}",
+            reply_markup=_telegram_lead_shortcut_markup(chat_id, lead),
+        )
+    else:
+        await _telegram_send_message(chat_id, "PDF ist bereit.", reply_markup=_telegram_lead_shortcut_markup(chat_id, lead))
+    return {"ok": bool(sent.get("ok")), "status": "lead_agent1_offer_sent", "leadId": lead.leadId, "offerPdfUrl": pdf_url}
 
 
 async def _telegram_handle_lead_shortcut(chat_id: str, callback_data: str) -> dict[str, object]:
@@ -1524,15 +1607,22 @@ async def _telegram_shortcut_send_offer(chat_id: str, lead: FinderLead, lang: st
     record = agent1_workflow_store.get(lead.leadId)
     if not record:
         record = await _run_agent1_offer_workflow(lead.leadId, start_call=False)
+    pdf_url = _telegram_offer_pdf_url(lead, record)
+    sent = await _telegram_send_document_url(chat_id, pdf_url, f"Angebot fuer {lead.businessName}")
+    if not sent.get("ok"):
+        await _telegram_send_message(
+            chat_id,
+            f"Angebot fuer {lead.businessName}\n{pdf_url}\n\nDu kannst diesen Link direkt an den Lead weiterleiten.",
+            reply_markup=_telegram_lead_shortcut_markup(chat_id, lead),
+        )
+    return {"ok": True, "status": "lead_offer_sent_to_chat", "leadId": lead.leadId, "offerPdfUrl": pdf_url}
+
+
+def _telegram_offer_pdf_url(lead: FinderLead, record: dict[str, object]) -> str:
     pdf_url = str(record.get("offerPdfUrl") or record.get("offerPdfLocalUrl") or f"/api/leads/{lead.leadId}/offer.pdf")
     if pdf_url.startswith("/"):
         pdf_url = f"{(_telegram_public_base_url() or '').rstrip()}{pdf_url}"
-    await _telegram_send_message(
-        chat_id,
-        f"Angebot fuer {lead.businessName}\n{pdf_url}\n\nDu kannst diesen Link direkt an den Lead weiterleiten.",
-        reply_markup=_telegram_lead_shortcut_markup(chat_id, lead),
-    )
-    return {"ok": True, "status": "lead_offer_sent_to_chat", "leadId": lead.leadId, "offerPdfUrl": pdf_url}
+    return pdf_url
 
 
 async def _telegram_send_lead_card(chat_id: str, lead: FinderLead, lang: str) -> None:
@@ -1725,15 +1815,16 @@ def _telegram_parse_lead_action(todo: str) -> dict[str, object] | None:
     wants_start = any(token in normalized for token in ("starte", "start", "ruf", "rufe", "call", "anrufen"))
     if "lead" not in normalized or not wants_start:
         return None
+    intent = "call" if any(token in normalized for token in ("ruf", "rufe", "call", "anrufen")) else "agent1_offer"
     if "morgen" in normalized and any(token in normalized for token in ("faellig", "fällig", "due")):
-        return {"type": "start_due", "scope": "all" if "alle" in normalized else "one", "due": "tomorrow"}
+        return {"type": "start_due", "scope": "all" if "alle" in normalized else "one", "due": "tomorrow", "intent": intent}
     if "gestern" in normalized:
-        return {"type": "start_recent", "scope": "one", "when": "yesterday"}
+        return {"type": "start_recent", "scope": "one", "when": "yesterday", "intent": intent}
     name_match = re.search(r"\blead\s+(?:von\s+)?([A-Za-zÀ-ÖØ-öø-ÿ0-9][\wÀ-ÖØ-öø-ÿ .'-]{1,80})", todo, re.IGNORECASE)
     if name_match:
         name = re.sub(r"\b(?:an|starten|starte|rufen|anrufen|callen)\b.*$", "", name_match.group(1), flags=re.IGNORECASE).strip()
-        return {"type": "start_named", "scope": "one", "name": name}
-    return {"type": "start_next", "scope": "one"}
+        return {"type": "start_named", "scope": "one", "name": name, "intent": intent}
+    return {"type": "start_next", "scope": "one", "intent": intent}
 
 
 def _telegram_select_leads_for_action(todo: str, action: dict[str, object]) -> list[FinderLead]:
@@ -1990,6 +2081,18 @@ async def _telegram_send_photo(
         payload["reply_markup"] = reply_markup
     try:
         return await _telegram_api_request("sendPhoto", payload, raise_for_missing_token=False)
+    except HTTPException:
+        return {"ok": False}
+
+
+async def _telegram_send_document_url(chat_id: str, document_url: str, caption: str) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "chat_id": chat_id,
+        "document": document_url,
+        "caption": caption[:1000],
+    }
+    try:
+        return await _telegram_api_request("sendDocument", payload, raise_for_missing_token=False)
     except HTTPException:
         return {"ok": False}
 
@@ -2380,6 +2483,8 @@ def _telegram_text(lang: str, key: str) -> str:
             "text_instruction": "Alles klar, tippe die Antwort einfach hier in den Chat.",
             "voice_instruction": "Alles klar, nimm jetzt eine Sprachnachricht auf und sende sie hier.",
             "voice_control_ready": "Voice Control ist bereit. Sende einen Befehl wie: Wie viele Leads gibt es in Frankfurt? Oder: Starte den Solar Lead Workflow in Mainz.",
+            "kill_switch_done": "STOPP ist aktiv. Ich habe die laufende Telegram-Session beendet und ignoriere alte Buttons. Starte neu mit /start, /new oder /voice.",
+            "kill_switch_idle": "STOPP ist aktiv. Starte neu mit /start, /new oder /voice.",
         },
         "en": {
             "help": "Hey! Type /new or /formula and I will collect the solar data. After that, /finalize starts the Telegram quote chat.",
@@ -2404,6 +2509,8 @@ def _telegram_text(lang: str, key: str) -> str:
             "text_instruction": "Got it, type the answer here in the chat.",
             "voice_instruction": "Got it, record a voice message now and send it here.",
             "voice_control_ready": "Voice Control is ready. Send a command like: How many leads are there in Frankfurt? Or: Start the solar lead workflow in Mainz.",
+            "kill_switch_done": "STOP is active. I ended the current Telegram session and will ignore old buttons. Restart with /start, /new, or /voice.",
+            "kill_switch_idle": "STOP is active. Restart with /start, /new, or /voice.",
         },
         "it": {
             "help": "SolarPingu Telegram Agent. /new raccoglie i dati essenziali del lead, /finalize lo salva nell'hub, /language cambia lingua. Le risposte libere possono essere testo o voce.",
@@ -2428,6 +2535,8 @@ def _telegram_text(lang: str, key: str) -> str:
             "text_instruction": "Va bene, scrivi la risposta qui in chat.",
             "voice_instruction": "Va bene, registra ora un messaggio vocale e invialo qui.",
             "voice_control_ready": "Voice Control e pronto. Invia un comando come: Quanti lead ci sono a Francoforte?",
+            "kill_switch_done": "STOP attivo. Ho terminato la sessione Telegram corrente e ignoro i vecchi pulsanti. Riavvia con /start, /new o /voice.",
+            "kill_switch_idle": "STOP attivo. Riavvia con /start, /new o /voice.",
         },
         "es": {
             "help": "SolarPingu Telegram Agent. /new recoge los datos esenciales del lead, /finalize lo guarda en el hub, /language cambia el idioma. Las respuestas libres pueden ser texto o voz.",
@@ -2452,6 +2561,8 @@ def _telegram_text(lang: str, key: str) -> str:
             "text_instruction": "Perfecto, escribe la respuesta aquí en el chat.",
             "voice_instruction": "Perfecto, graba ahora un mensaje de voz y envíalo aquí.",
             "voice_control_ready": "Voice Control está listo. Envía un comando como: ¿Cuántos leads hay en Frankfurt?",
+            "kill_switch_done": "STOP activo. He terminado la sesión actual de Telegram e ignoraré botones antiguos. Reinicia con /start, /new o /voice.",
+            "kill_switch_idle": "STOP activo. Reinicia con /start, /new o /voice.",
         },
     }
     return texts.get(lang, texts["de"]).get(key, key)
