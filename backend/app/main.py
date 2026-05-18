@@ -23,6 +23,7 @@ from app.models import (
     Agent1DeliveryStatus,
     AgentRunRequest,
     AgentRunResponse,
+    BusinessCandidate,
     BusinessLeadSource,
     BusinessSearchRequest,
     CallAgentLeadInput,
@@ -1166,7 +1167,7 @@ async def _telegram_handle_message(
     command_parts = text.split(maxsplit=1) if text.startswith("/") else []
     command = command_parts[0].lower() if command_parts else ""
     command_arg = command_parts[1].strip() if len(command_parts) > 1 else ""
-    restart_commands = {"/start", "/new", "/formula", "/voice", "/manager", "/language", "/help", "/api"}
+    restart_commands = {"/start", "/new", "/reset", "/formula", "/voice", "/manager", "/language", "/help", "/api"}
 
     if _telegram_is_kill_switch(text):
         return await _telegram_kill_switch(chat_id, session, lang)
@@ -1197,17 +1198,14 @@ async def _telegram_handle_message(
         if command_arg:
             return await _telegram_voice_control_step(chat_id, session, command_arg, lang)
         return {"ok": True, "status": "voice_control_ready", "lang": lang}
+    if command in {"/reset", "/new"}:
+        return await _telegram_start_solar_advisor(chat_id, session, lang)
     if command == "/start" and command_arg:
-        return await _telegram_start_existing_lead(chat_id, session, command_arg)
+        if command_arg.upper().startswith(("L-", "TG-", "ADDR-")):
+            return await _telegram_start_existing_lead(chat_id, session, command_arg)
+        return await _telegram_start_solar_advisor(chat_id, session, lang, command_arg)
     if command == "/start":
-        session = _telegram_language_selection_session(lang)
-        _save_telegram_session(chat_id, session)
-        await _telegram_send_message(
-            chat_id,
-            _telegram_text(lang, "choose_language"),
-            reply_markup=_telegram_language_keyboard(),
-        )
-        return {"ok": True, "status": "language_selection_started", "lang": lang}
+        return await _telegram_start_solar_advisor(chat_id, session, lang)
     if command == "/help":
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "help"), reply_markup=_telegram_language_keyboard())
@@ -1221,7 +1219,7 @@ async def _telegram_handle_message(
             reply_markup=_telegram_language_keyboard(),
         )
         return {"ok": True, "status": "language_menu_sent"}
-    if command in {"/formula", "/new"}:
+    if command == "/formula":
         session = _telegram_language_selection_session(lang)
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "choose_language"), reply_markup=_telegram_language_keyboard())
@@ -1241,12 +1239,192 @@ async def _telegram_handle_message(
         return await _telegram_formula_step(chat_id, session, text)
     if session.get("mode") == "messenger":
         return await _telegram_messenger_step(chat_id, session, text)
+    if session.get("mode") == "solar_advisor":
+        return await _telegram_solar_advisor_step(chat_id, session, text, user or {}, lang)
     if session.get("mode") == "voice_control":
         return await _telegram_voice_control_step(chat_id, session, text, lang)
 
-    session.update({"mode": "voice_control", "currentStep": "command"})
+    return await _telegram_start_solar_advisor(chat_id, session, lang, text)
+
+
+async def _telegram_start_solar_advisor(
+    chat_id: str,
+    session: dict[str, object],
+    lang: str,
+    initial_address: str | None = None,
+) -> dict[str, object]:
+    session.clear()
+    session.update(
+        {
+            "mode": "solar_advisor",
+            "currentStep": "address",
+            "lang": lang,
+            "data": {},
+            "killSwitch": False,
+            "locked": False,
+        }
+    )
     _save_telegram_session(chat_id, session)
-    return await _telegram_voice_control_step(chat_id, session, text, lang)
+    if initial_address and initial_address.strip():
+        return await _telegram_solar_advisor_step(chat_id, session, initial_address.strip(), {}, lang)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address"))
+    return {"ok": True, "status": "solar_advisor_started", "lang": lang}
+
+
+async def _telegram_solar_advisor_step(
+    chat_id: str,
+    session: dict[str, object],
+    text: str,
+    user: dict[str, object] | None,
+    lang: str,
+) -> dict[str, object]:
+    if session.get("locked"):
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_locked"))
+        return {"ok": True, "status": "solar_advisor_locked"}
+
+    data = session.setdefault("data", {})
+    if not isinstance(data, dict):
+        data = {}
+        session["data"] = data
+    step = str(session.get("currentStep") or "address")
+    cleaned = text.strip()
+    if not cleaned:
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address" if step == "address" else "advisor_ask_wish"))
+        return {"ok": True, "status": "solar_advisor_empty"}
+
+    if step == "address":
+        data["address"] = cleaned
+        session["currentStep"] = "wish"
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_wish"))
+        return {"ok": True, "status": "solar_advisor_address_saved"}
+
+    data["wish"] = cleaned
+    data["userName"] = _telegram_user_name(user or {})
+    session["currentStep"] = "running"
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_running"))
+    return await _telegram_run_solar_advisor(chat_id, session, lang)
+
+
+async def _telegram_run_solar_advisor(
+    chat_id: str,
+    session: dict[str, object],
+    lang: str,
+) -> dict[str, object]:
+    data = session.get("data") if isinstance(session.get("data"), dict) else {}
+    address = str(data.get("address") or "").strip()
+    wish = str(data.get("wish") or "").strip()
+    if not address:
+        session["currentStep"] = "address"
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address"))
+        return {"ok": False, "status": "solar_advisor_missing_address"}
+
+    try:
+        decision = await evaluation_service.evaluate(
+            AddressEvaluationRequest(
+                address=address,
+                name=str(data.get("userName") or "Telegram Solar Inquiry"),
+                batteryInterest=_telegram_wish_mentions_battery(wish),
+                objections=_telegram_wish_objections(wish),
+            )
+        )
+        business = BusinessCandidate(
+            placeId=decision.placeId or decision.leadId,
+            businessName="Telegram Solar Inquiry",
+            category="residential_solar",
+            address=decision.formattedAddress,
+            latitude=decision.latitude,
+            longitude=decision.longitude,
+            source=BusinessLeadSource.MOCK,
+        )
+        roof_image = solar_service.get_cached_image_for_url(decision.roofImageUrl)
+        vision = await vision_service.analyze_roof_image(roof_image, business, decision)
+        image_url = _telegram_absolute_asset_url(decision.roofImageUrl)
+        if image_url:
+            await _telegram_send_photo(chat_id, image_url, _telegram_text(lang, "advisor_roof_caption"))
+        await _telegram_send_message(chat_id, _telegram_format_solar_advisor_result(decision, vision, wish, lang))
+    except Exception as exc:
+        session["currentStep"] = "address"
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_failed"))
+        return {"ok": False, "status": "solar_advisor_failed", "error": str(exc)}
+
+    session.update({"locked": True, "mode": "solar_advisor", "currentStep": "locked"})
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_done_locked"))
+    return {"ok": True, "status": "solar_advisor_completed", "leadId": decision.leadId}
+
+
+def _telegram_wish_mentions_battery(wish: str) -> bool:
+    lowered = wish.lower()
+    return any(token in lowered for token in ("speicher", "battery", "batterie", "akku"))
+
+
+def _telegram_wish_objections(wish: str) -> list[str]:
+    lowered = wish.lower()
+    objections: list[str] = []
+    if any(token in lowered for token in ("budget", "preis", "kosten", "teuer", "finanz")):
+        objections.append("price concern")
+    if any(token in lowered for token in ("schnell", "sofort", "soon", "dringend")):
+        objections.append("urgent timeline")
+    if any(token in lowered for token in ("denkmalschutz", "shadow", "schatten", "tree", "baum")):
+        objections.append("roof constraint")
+    return objections[:8]
+
+
+def _telegram_user_name(user: dict[str, object]) -> str:
+    first = str(user.get("first_name") or "").strip()
+    last = str(user.get("last_name") or "").strip()
+    full = " ".join(part for part in (first, last) if part)
+    return full or str(user.get("username") or "").strip() or "Telegram Solar Inquiry"
+
+
+def _telegram_format_solar_advisor_result(
+    decision: ProjectDecision,
+    vision: VisionAnalysis,
+    wish: str,
+    lang: str,
+) -> str:
+    decision_label = _telegram_enum_value(decision.decision).replace("_", " ").title()
+    next_action = _telegram_enum_value(decision.nextAction).replace("_", " ").lower()
+    blockers = ", ".join(vision.blockers[:3]) if vision.blockers else ("keine klaren Blocker" if lang == "de" else "no clear blockers")
+    wish_line = f"\nWunsch beruecksichtigt: {wish[:180]}" if lang == "de" and wish else f"\nWish considered: {wish[:180]}" if wish else ""
+    if lang == "de":
+        return (
+            "Solar-Analyse fertig.\n\n"
+            f"Adresse: {decision.formattedAddress}\n"
+            f"Paneele: {decision.panelCount} x {int(decision.panelCapacityWatts)} W\n"
+            f"Leistung: {decision.estimatedKwPeak:.1f} kWp\n"
+            f"Jahresertrag: ca. {decision.yearlyEnergyKwh:,} kWh\n"
+            f"Ersparnis: ca. {decision.annualSavingsEstimate:,} EUR/Jahr\n"
+            f"Preisrahmen: ca. {decision.estimatedPriceMin:,}-{decision.estimatedPriceMax:,} EUR\n"
+            f"Amortisation: ca. {decision.paybackYears:.1f} Jahre\n"
+            f"Entscheidung: {decision_label}\n"
+            f"Naechster Schritt: {next_action}\n"
+            f"Featherless Dachcheck: Score {vision.visualSolarPotentialScore:.0%}, Typ {vision.roofType}, Blocker: {blockers}"
+            f"{wish_line}"
+        )
+    return (
+        "Solar analysis complete.\n\n"
+        f"Address: {decision.formattedAddress}\n"
+        f"Panels: {decision.panelCount} x {int(decision.panelCapacityWatts)} W\n"
+        f"System size: {decision.estimatedKwPeak:.1f} kWp\n"
+        f"Yearly yield: approx. {decision.yearlyEnergyKwh:,} kWh\n"
+        f"Savings: approx. EUR {decision.annualSavingsEstimate:,}/year\n"
+        f"Price range: approx. EUR {decision.estimatedPriceMin:,}-{decision.estimatedPriceMax:,}\n"
+        f"Payback: approx. {decision.paybackYears:.1f} years\n"
+        f"Decision: {decision_label}\n"
+        f"Next step: {next_action}\n"
+        f"Featherless roof check: score {vision.visualSolarPotentialScore:.0%}, type {vision.roofType}, blockers: {blockers}"
+        f"{wish_line}"
+    )
+
+
+def _telegram_enum_value(value: object) -> str:
+    enum_value = getattr(value, "value", value)
+    return str(enum_value or "")
 
 
 async def _telegram_start_existing_lead(
@@ -2580,6 +2758,8 @@ async def _telegram_handle_voice_message(
         session.update({"mode": "voice_control", "currentStep": "command"})
         _save_telegram_session(chat_id, session)
         return await _telegram_voice_control_step(chat_id, session, transcript, lang)
+    if session.get("mode") == "solar_advisor":
+        return await _telegram_solar_advisor_step(chat_id, session, transcript, user or {}, lang)
     if session.get("mode") == "intake":
         return await _telegram_formula_step(chat_id, session, transcript)
     if session.get("mode") == "messenger":
@@ -3109,6 +3289,13 @@ def _telegram_text(lang: str, key: str) -> str:
             "voice_control_ready": "Voice Control ist bereit. Sende einen Befehl wie: Wie viele Leads gibt es in Frankfurt? Oder: Starte den Solar Lead Workflow in Mainz.",
             "kill_switch_done": "STOPP ist aktiv. Ich habe die laufende Telegram-Session beendet und ignoriere alte Buttons. Starte neu mit /start, /new oder /voice.",
             "kill_switch_idle": "STOPP ist aktiv. Starte neu mit /start, /new oder /voice.",
+            "advisor_ask_address": "Hi! Sende bitte deine genaue Adresse fuer die Solar-Analyse. Text oder Sprachnachricht geht beides.",
+            "advisor_ask_wish": "Danke. Was ist dir wichtig? Zum Beispiel Speicher, Wallbox, Budget, schnelle Installation oder nur maximale Ersparnis. Du kannst auch einfach 'weiter' senden.",
+            "advisor_running": "Alles klar, ich pruefe jetzt Dachbild, Solar API und Featherless Dachcheck.",
+            "advisor_roof_caption": "Dachbild aus der Solar-Analyse.",
+            "advisor_done_locked": "Diese Anfrage ist abgeschlossen. Fuer diesen Telegram-User ist der Bot jetzt gesperrt. Mit /reset kannst du eine neue Test-Anfrage starten.",
+            "advisor_locked": "Diese Anfrage wurde bereits abgeschlossen und ist fuer diesen Telegram-User gesperrt. Mit /reset startest du eine neue Test-Anfrage.",
+            "advisor_failed": "Die Analyse ist gerade fehlgeschlagen. Bitte pruefe die Adresse und sende sie noch einmal.",
         },
         "en": {
             "help": "Hey! Type /new or /formula and I will collect the solar data. After that, /finalize starts the Telegram quote chat.",
@@ -3135,6 +3322,13 @@ def _telegram_text(lang: str, key: str) -> str:
             "voice_control_ready": "Voice Control is ready. Send a command like: How many leads are there in Frankfurt? Or: Start the solar lead workflow in Mainz.",
             "kill_switch_done": "STOP is active. I ended the current Telegram session and will ignore old buttons. Restart with /start, /new, or /voice.",
             "kill_switch_idle": "STOP is active. Restart with /start, /new, or /voice.",
+            "advisor_ask_address": "Hi! Please send your exact address for the solar analysis. Text and voice messages both work.",
+            "advisor_ask_wish": "Thanks. What matters to you? Battery, EV charger, budget, fast install, or maximum savings. You can also send 'continue'.",
+            "advisor_running": "Got it. I am checking the roof image, Solar API, and Featherless roof analysis now.",
+            "advisor_roof_caption": "Roof image from the solar analysis.",
+            "advisor_done_locked": "This request is complete. This Telegram user is now locked. Use /reset to start a new test request.",
+            "advisor_locked": "This request was already completed and this Telegram user is locked. Use /reset to start a new test request.",
+            "advisor_failed": "The analysis failed just now. Please check the address and send it again.",
         },
         "it": {
             "help": "SolarPingu Telegram Agent. /new raccoglie i dati essenziali del lead, /finalize lo salva nell'hub, /language cambia lingua. Le risposte libere possono essere testo o voce.",
