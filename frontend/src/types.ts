@@ -107,6 +107,7 @@ export type TwilioOutboundCallResponse = {
   callMode?: CallMode;
   preferredLanguage?: PreferredLanguage;
   toNumberMode?: "default_test_number" | "real_manual_number" | string;
+  twilioAccountMode?: "cold" | "warm" | string;
   realManualCallsEnabled?: boolean;
 };
 

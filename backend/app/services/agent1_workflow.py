@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
+
+from app.config import get_settings
 from app.models import FinderLead, ProjectDecision
 
 
@@ -81,11 +84,11 @@ def create_agent1_workflow_record(
 
 def create_offer(*, lead: FinderLead, decision: ProjectDecision) -> dict[str, Any]:
     offer_id = f"OFF-{uuid4().hex[:8].upper()}"
-    package_name = "SolarPingu Smart PV Paket"
+    package_name = "SolarPingu Smart PV Package"
     if decision.estimatedKwPeak >= 100:
-        package_name = "SolarPingu Gewerbe PV Paket"
+        package_name = "SolarPingu Commercial PV Package"
     elif lead.leadType.value == "B2C":
-        package_name = "SolarPingu Home PV Paket"
+        package_name = "SolarPingu Home PV Package"
     return {
         "offerId": offer_id,
         "leadId": lead.leadId,
@@ -101,20 +104,20 @@ def create_offer(*, lead: FinderLead, decision: ProjectDecision) -> dict[str, An
         "annualSavingsEstimate": decision.annualSavingsEstimate,
         "paybackYears": decision.paybackYears,
         "valuePitch": [
-            "PV-Potenzial und Wirtschaftlichkeit wurden automatisiert vorgeprueft.",
-            "Preisrange basiert auf Dachpotenzial, Systemgroesse und aktuellen Annahmen.",
-            "Finale Statik, Zaehlerplatz und Verschattung werden im Termin validiert.",
+            "Solar potential and financial viability were pre-checked automatically.",
+            "The price range is based on roof potential, system size, and current assumptions.",
+            "Structural details, meter cabinet, and shading will be validated in the consultation.",
         ],
         "solutions": _build_solution_lines(lead=lead, decision=decision),
         "assumptions": [
-            f"{decision.panelCount} Module mit {decision.panelCapacityWatts:.0f} Wp angenommen.",
-            f"Geschaetzte Jahresproduktion: {decision.yearlyEnergyKwh} kWh.",
-            f"Amortisation grob: {decision.paybackYears:.1f} Jahre.",
+            f"{decision.panelCount} panels at {decision.panelCapacityWatts:.0f} Wp assumed.",
+            f"Estimated annual production: {decision.yearlyEnergyKwh} kWh.",
+            f"Indicative payback period: {decision.paybackYears:.1f} years.",
         ],
         "nextSteps": [
-            "Lead telefonisch oder per Telegram nachqualifizieren.",
-            "Dach- und Verbrauchsdaten validieren.",
-            "Finales Angebot durch Installateur bestaetigen und versenden.",
+            "Qualify the lead by phone or Telegram.",
+            "Validate roof and consumption data.",
+            "Confirm and send the final installer proposal.",
         ],
     }
 
@@ -124,12 +127,12 @@ def render_offer_pdf_bytes(record: dict[str, Any]) -> bytes:
     solar = record.get("solar") or record.get("solarEnrichment") or {}
     offer = record.get("offer") or {}
     price = offer.get("priceRange") or {}
-    roof_image = _load_roof_image(solar.get("roofImageUrl"))
+    roof_image = _load_offer_image(lead.get("roofImageUrl") or solar.get("roofImageUrl"), solar)
     stats = [
-        ("Anlagengroesse", f"{_num(offer.get('systemSizeKwp'))} kWp"),
-        ("Jahresertrag", f"{_int(offer.get('yearlyEnergyKwh'))} kWh"),
-        ("Ersparnis/Jahr", f"{_int(offer.get('annualSavingsEstimate'))} EUR"),
-        ("Amortisation", f"{_num(offer.get('paybackYears'))} Jahre"),
+        ("System size", f"{_num(offer.get('systemSizeKwp'))} kWp"),
+        ("Annual yield", f"{_int(offer.get('yearlyEnergyKwh'))} kWh"),
+        ("Annual savings", f"{_int(offer.get('annualSavingsEstimate'))} EUR"),
+        ("Payback", f"{_num(offer.get('paybackYears'))} years"),
     ]
     price_range = f"{_int(price.get('min'))} - {_int(price.get('max'))} {price.get('currency') or 'EUR'}"
     content = _offer_pdf_content_stream(
@@ -146,17 +149,17 @@ def render_offer_pdf_bytes(record: dict[str, Any]) -> bytes:
 def _build_solution_lines(*, lead: FinderLead, decision: ProjectDecision) -> list[str]:
     reason = lead.qualificationReason.lower()
     solutions = [
-        f"PV-Anlage mit ca. {decision.estimatedKwPeak:.1f} kWp fuer den Standort.",
-        "Automatisierte Dach- und Wirtschaftlichkeitspruefung als Angebotsbasis.",
+        f"PV system of approximately {decision.estimatedKwPeak:.1f} kWp for this site.",
+        "Automated roof and financial viability check as the proposal baseline.",
     ]
     if "speicher" in reason:
-        solutions.append("Batteriespeicher im Angebot beruecksichtigen.")
+        solutions.append("Include battery storage in the proposal.")
     else:
-        solutions.append("Speicher als Option im Beratungstermin pruefen.")
+        solutions.append("Review battery storage as an option during the consultation.")
     if "telefon" in reason or lead.phone:
-        solutions.append("Telefonische Nachqualifizierung und Terminabstimmung durch Agent 1.")
+        solutions.append("Phone qualification and appointment coordination by Agent 1.")
     if decision.nextAction:
-        solutions.append("Finales Installateurangebot nach Verbrauchs- und Dachvalidierung.")
+        solutions.append("Final installer quote after consumption and roof validation.")
     return solutions
 
 
@@ -169,41 +172,45 @@ def _offer_pdf_content_stream(
     price_range: str,
     has_image: bool,
 ) -> bytes:
+    image_x = 318
+    image_y = 574
+    image_w = 235
+    image_h = 148
     ops: list[str] = [
         "0.047 0.243 0.292 rg",
         "0 742 595 100 re f",
         "1 1 1 rg",
-        "BT /F2 24 Tf 42 795 Td (SolarPingu Angebot) Tj ET",
-        f"BT /F1 10 Tf 42 775 Td ({_pdf_escape(str(offer.get('offerId') or 'Vorlaeufiges Angebot'))}) Tj ET",
+        "BT /F2 24 Tf 42 795 Td (SolarPingu Proposal) Tj ET",
+        f"BT /F1 10 Tf 42 775 Td ({_pdf_escape(str(offer.get('offerId') or 'Preliminary proposal'))}) Tj ET",
         "0.925 0.965 0.945 rg",
         "0 724 595 18 re f",
         "0.047 0.243 0.292 rg",
         f"BT /F1 10 Tf 42 730 Td ({_pdf_escape(str(lead.get('businessName') or lead.get('leadId') or 'Lead'))}) Tj ET",
         "0.08 0.08 0.08 rg",
-        f"BT /F2 14 Tf 42 690 Td ({_pdf_escape(str(offer.get('packageName') or 'SolarPingu PV Paket'))}) Tj ET",
-        f"BT /F1 10 Tf 42 672 Td (Adresse: {_pdf_escape(str(lead.get('address') or 'offen'))}) Tj ET",
-        f"BT /F1 10 Tf 42 657 Td (Standort: {_pdf_escape(str(solar.get('formattedAddress') or solar.get('inputAddress') or 'in Pruefung'))}) Tj ET",
+        f"BT /F2 14 Tf 42 690 Td ({_pdf_escape(_english_package_name(offer.get('packageName')))}) Tj ET",
+        f"BT /F1 10 Tf 42 672 Td (Address: {_pdf_escape(str(lead.get('address') or 'pending'))}) Tj ET",
+        f"BT /F1 10 Tf 42 657 Td (Site: {_pdf_escape(str(solar.get('formattedAddress') or solar.get('inputAddress') or 'under review'))}) Tj ET",
     ]
     if has_image:
         ops.extend(
             [
                 "q",
-                "220 0 0 124 333 594 cm",
+                f"{image_w} 0 0 {image_h} {image_x} {image_y} cm",
                 "/Im1 Do",
                 "Q",
                 "0.047 0.243 0.292 RG",
-                "333 594 220 124 re S",
+                f"{image_x} {image_y} {image_w} {image_h} re S",
                 "0.25 0.25 0.25 rg",
-                "BT /F1 8 Tf 333 582 Td (Standortbild / Dachumfeld aus Agent-2-Pruefung) Tj ET",
+                f"BT /F1 8 Tf {image_x} {image_y - 12} Td (Actual roof image from Agent 2 / Google Maps Static) Tj ET",
             ]
         )
     else:
         ops.extend(
             [
                 "0.94 0.94 0.90 rg",
-                "333 594 220 124 re f",
+                f"{image_x} {image_y} {image_w} {image_h} re f",
                 "0.30 0.30 0.30 rg",
-                "BT /F1 10 Tf 355 655 Td (Standortbild wird nachgeladen) Tj ET",
+                f"BT /F1 10 Tf {image_x + 24} {image_y + 72} Td (Roof image unavailable) Tj ET",
             ]
         )
 
@@ -221,40 +228,40 @@ def _offer_pdf_content_stream(
             ]
         )
 
-    _append_text_block(ops, 42, 492, "Preisindikation", [price_range], font_size=18, leading=22)
+    _append_text_block(ops, 42, 492, "Indicative price range", [price_range], font_size=18, leading=22)
     _append_text_block(
         ops,
         42,
         444,
-        "Empfohlene Loesungen",
-        [f"- {line}" for line in offer.get("solutions", [])],
-        font_size=11,
-        leading=16,
+        "Recommended solution",
+        [f"- {line}" for line in _english_offer_lines(offer.get("solutions"), "The site is suitable for a tailored PV proposal.")],
+        font_size=10,
+        leading=14,
     )
     _append_text_block(
         ops,
         42,
         312,
-        "Annahmen & Estimates",
-        [f"- {line}" for line in offer.get("assumptions", [])],
-        font_size=11,
-        leading=16,
+        "Assumptions & estimates",
+        [f"- {line}" for line in _english_offer_lines(offer.get("assumptions"), "Final values depend on roof validation and consumption data.")],
+        font_size=10,
+        leading=14,
     )
     _append_text_block(
         ops,
         42,
         210,
-        "Naechste Schritte",
-        [f"- {line}" for line in offer.get("nextSteps", [])],
-        font_size=11,
-        leading=16,
+        "Next steps",
+        [f"- {line}" for line in _english_offer_lines(offer.get("nextSteps"), "Confirm the technical details and send the final installer quote.")],
+        font_size=10,
+        leading=14,
     )
     ops.extend(
         [
             "0.047 0.243 0.292 rg",
             "42 54 511 2 re f",
             "0.30 0.30 0.30 rg",
-            "BT /F1 8 Tf 42 38 Td (Vorlaeufige automatisierte Schaetzung. Finale Preise nach technischer Validierung.) Tj ET",
+            "BT /F1 8 Tf 42 38 Td (Preliminary automated estimate. Final pricing requires technical validation.) Tj ET",
         ]
     )
     return "\n".join(ops).encode("latin-1", errors="replace")
@@ -319,19 +326,56 @@ def _pdf_document(content_stream: bytes, image: dict[str, Any] | None) -> bytes:
     return bytes(pdf)
 
 
-def _load_roof_image(roof_image_url: object) -> dict[str, Any] | None:
-    if not roof_image_url:
-        return None
+def _load_offer_image(image_url: object, solar: dict[str, Any]) -> dict[str, Any] | None:
+    value = str(image_url or "")
     try:
-        from app.services.solar import SolarService
+        if value:
+            from app.services.solar import SolarService
 
-        cached_image = SolarService().get_cached_image_for_url(str(roof_image_url))
-        if cached_image is None:
-            return None
-        return _parse_png_for_pdf(cached_image.content)
+            cached_image = SolarService().get_cached_image_for_url(value)
+            if cached_image is not None:
+                parsed = _parse_image_for_pdf(cached_image.content, cached_image.media_type)
+                if parsed is not None:
+                    return parsed
+        return _load_maps_static_roof_image(solar)
     except Exception as exc:
-        print(f"Could not load roof image for offer PDF: {exc}")
+        print(f"Could not load offer image for PDF: {exc}")
         return None
+
+
+def _load_maps_static_roof_image(solar: dict[str, Any]) -> dict[str, Any] | None:
+    settings = get_settings()
+    if not settings.maps_static_api_key:
+        return None
+    latitude = solar.get("latitude")
+    longitude = solar.get("longitude")
+    try:
+        lat = float(latitude)
+        lng = float(longitude)
+    except (TypeError, ValueError):
+        return None
+    params = {
+        "center": f"{lat},{lng}",
+        "zoom": settings.google_maps_static_zoom,
+        "size": settings.google_maps_static_size,
+        "scale": settings.google_maps_static_scale,
+        "maptype": "satellite",
+        "format": "jpg",
+        "key": settings.maps_static_api_key,
+    }
+    with httpx.Client(timeout=httpx.Timeout(settings.external_api_timeout_seconds), follow_redirects=True) as client:
+        response = client.get(settings.google_maps_static_url, params=params)
+        response.raise_for_status()
+    return _parse_image_for_pdf(response.content, response.headers.get("content-type", "image/png"))
+
+
+def _parse_image_for_pdf(content: bytes, media_type: str | None) -> dict[str, Any] | None:
+    normalized = str(media_type or "").lower()
+    if content.startswith(b"\x89PNG\r\n\x1a\n") or "png" in normalized:
+        return _parse_png_for_pdf(content)
+    if content.startswith(b"\xff\xd8") or "jpeg" in normalized or "jpg" in normalized:
+        return _parse_jpeg_for_pdf(content)
+    return None
 
 
 def _parse_png_for_pdf(content: bytes) -> dict[str, Any] | None:
@@ -374,7 +418,50 @@ def _parse_png_for_pdf(content: bytes) -> dict[str, Any] | None:
         "colors": colors,
         "colorSpace": color_space,
         "data": bytes(idat),
+        "filter": b"/FlateDecode",
+        "decodeParms": f"/DecodeParms << /Predictor 15 /Colors {colors} /BitsPerComponent 8 /Columns {width} >> ".encode("ascii"),
     }
+
+
+def _parse_jpeg_for_pdf(content: bytes) -> dict[str, Any] | None:
+    size = _jpeg_size(content)
+    if size is None:
+        return None
+    width, height, components = size
+    color_space = b"/DeviceGray" if components == 1 else b"/DeviceRGB"
+    return {
+        "width": width,
+        "height": height,
+        "colors": components,
+        "colorSpace": color_space,
+        "data": content,
+        "filter": b"/DCTDecode",
+        "decodeParms": b"",
+    }
+
+
+def _jpeg_size(content: bytes) -> tuple[int, int, int] | None:
+    pos = 2
+    while pos + 9 < len(content):
+        if content[pos] != 0xFF:
+            pos += 1
+            continue
+        marker = content[pos + 1]
+        pos += 2
+        if marker in {0xD8, 0xD9}:
+            continue
+        if pos + 2 > len(content):
+            return None
+        length = struct.unpack(">H", content[pos : pos + 2])[0]
+        if length < 2 or pos + length > len(content):
+            return None
+        if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+            components = content[pos + 7]
+            height = struct.unpack(">H", content[pos + 3 : pos + 5])[0]
+            width = struct.unpack(">H", content[pos + 5 : pos + 7])[0]
+            return width, height, components
+        pos += length
+    return None
 
 
 def _png_image_object(image: dict[str, Any]) -> bytes:
@@ -384,8 +471,10 @@ def _png_image_object(image: dict[str, Any]) -> bytes:
         + f"/Width {image['width']} /Height {image['height']} ".encode("ascii")
         + b"/ColorSpace "
         + image["colorSpace"]
-        + b" /BitsPerComponent 8 /Filter /FlateDecode "
-        + f"/DecodeParms << /Predictor 15 /Colors {image['colors']} /BitsPerComponent 8 /Columns {image['width']} >> ".encode("ascii")
+        + b" /BitsPerComponent 8 /Filter "
+        + image.get("filter", b"/FlateDecode")
+        + b" "
+        + image.get("decodeParms", b"")
         + b"/Length "
         + str(len(data)).encode("ascii")
         + b" >>\nstream\n"
@@ -421,6 +510,46 @@ def _wrap_text(value: str, max_chars: int) -> list[str]:
     if current:
         lines.append(current)
     return lines or [""]
+
+
+def _english_offer_lines(value: object, fallback: str) -> list[str]:
+    if not isinstance(value, list):
+        return [fallback]
+    lines = [_translate_offer_line(str(item)) for item in value if str(item).strip()]
+    return lines or [fallback]
+
+
+def _translate_offer_line(value: str) -> str:
+    replacements = {
+        "Lead telefonisch oder per Telegram nachqualifizieren.": "Qualify the lead by phone or Telegram.",
+        "Dach- und Verbrauchsdaten validieren.": "Validate roof and consumption data.",
+        "Finales Angebot durch Installateur bestaetigen und versenden.": "Confirm and send the final installer proposal.",
+        "Automatisierte Dach- und Wirtschaftlichkeitspruefung als Angebotsbasis.": "Automated roof and financial viability check as the proposal baseline.",
+        "Batteriespeicher im Angebot beruecksichtigen.": "Include battery storage in the proposal.",
+        "Speicher als Option im Beratungstermin pruefen.": "Review battery storage as an option during the consultation.",
+        "Telefonische Nachqualifizierung und Terminabstimmung durch Agent 1.": "Phone qualification and appointment coordination by Agent 1.",
+        "Finales Installateurangebot nach Verbrauchs- und Dachvalidierung.": "Final installer quote after consumption and roof validation.",
+    }
+    if value in replacements:
+        return replacements[value]
+    value = value.replace("Geschaetzte Jahresproduktion:", "Estimated annual production:")
+    value = value.replace("Amortisation grob:", "Indicative payback period:")
+    value = value.replace("Jahre", "years")
+    value = value.replace("Module mit", "panels at")
+    value = value.replace("angenommen.", "assumed.")
+    value = value.replace("PV-Anlage mit ca.", "PV system of approximately")
+    value = value.replace("fuer den Standort.", "for this site.")
+    return value
+
+
+def _english_package_name(value: object) -> str:
+    name = str(value or "SolarPingu PV Package")
+    return (
+        name.replace("SolarPingu Smart PV Paket", "SolarPingu Smart PV Package")
+        .replace("SolarPingu Gewerbe PV Paket", "SolarPingu Commercial PV Package")
+        .replace("SolarPingu Home PV Paket", "SolarPingu Home PV Package")
+        .replace("SolarPingu PV Paket", "SolarPingu PV Package")
+    )
 
 
 def _simple_pdf(lines: list[str]) -> bytes:

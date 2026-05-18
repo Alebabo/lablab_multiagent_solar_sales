@@ -84,6 +84,21 @@ export async function planManagerCommand(command: string): Promise<ManagerComman
   });
 }
 
+export async function transcribeSpeechmaticsVoice(
+  audio: Blob,
+  language = "en",
+): Promise<SpeechmaticsTranscriptionResponse> {
+  const params = new URLSearchParams({
+    lang: language,
+    filename: `voice-command.${audio.type.includes("mp4") ? "mp4" : "webm"}`
+  });
+  return request<SpeechmaticsTranscriptionResponse>(`/api/speechmatics/transcribe?${params.toString()}`, {
+    method: "POST",
+    headers: audio.type ? { "Content-Type": audio.type } : undefined,
+    body: audio
+  });
+}
+
 export async function runAgent(
   agentId: AgentId,
   city: string,
@@ -126,11 +141,20 @@ export async function runLeadAgent1(lead: FinderLead): Promise<AgentRunResponse>
   });
 }
 
+export async function runLeadQualificationPipeline(leadId: string): Promise<Agent1WorkflowRecord> {
+  return request<Agent1WorkflowRecord>(`/api/workflows/${encodeURIComponent(leadId)}/run`, {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ startCall: false })
+  });
+}
+
 export async function runTwilioDefaultCall(
   lead?: FinderLead,
   callMode: CallMode = "cold",
   details?: ManualCallDetails,
 ): Promise<TwilioOutboundCallResponse> {
+  const normalizedLeadPhone = lead && callMode === "cold" ? normalizePhoneForTwilio(lead.phone) : undefined;
   return request<TwilioOutboundCallResponse>("/twilio/outbound/default-call", {
     method: "POST",
     headers: jsonHeaders,
@@ -142,8 +166,8 @@ export async function runTwilioDefaultCall(
       isManualLead: lead.source === "MOCK",
       website: "solarpingu.com",
       address: lead.address,
-      requestedToNumber: lead.source === "MOCK" ? normalizePhoneForTwilio(lead.phone) : undefined,
-      toNumber: lead.source === "MOCK" ? normalizePhoneForTwilio(lead.phone) : undefined,
+      requestedToNumber: normalizedLeadPhone,
+      toNumber: normalizedLeadPhone,
       contactName: details?.contactName,
       contactEmail: details?.contactEmail,
       callGoal: details?.callGoal,
@@ -152,6 +176,35 @@ export async function runTwilioDefaultCall(
     } : { callMode }),
   });
 }
+
+export type Agent1WorkflowRecord = {
+  leadId: string;
+  status?: string;
+  lead?: Partial<FinderLead> | null;
+  solar?: {
+    roofImageUrl?: string | null;
+    estimatedKwPeak?: number;
+    yearlyEnergyKwh?: number;
+    panelCount?: number;
+    profitabilityScore?: number;
+    decision?: FinderLead["solar"]["decision"];
+    reasoning?: string;
+  } | null;
+  offer?: Record<string, unknown> | null;
+  offerPdfUrl?: string | null;
+  offerPdfLocalUrl?: string | null;
+  agent1Qualification?: {
+    status?: string;
+    summary?: string;
+    nextAction?: string;
+  } | null;
+};
+
+export type SpeechmaticsTranscriptionResponse = {
+  ok: boolean;
+  transcript: string;
+  language: string;
+};
 
 function normalizePhoneForTwilio(phone?: string | null): string | undefined {
   const compact = (phone || "").replace(/[\s()./-]/g, "");

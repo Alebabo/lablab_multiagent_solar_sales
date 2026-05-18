@@ -48,6 +48,7 @@ class SolarDataSource(StringEnum):
 
 class RoofImageSource(StringEnum):
     GOOGLE_MAPS_STATIC = "GOOGLE_MAPS_STATIC"
+    GOOGLE_SOLAR_DATA_LAYER = "GOOGLE_SOLAR_DATA_LAYER"
     UNAVAILABLE = "UNAVAILABLE"
 
 

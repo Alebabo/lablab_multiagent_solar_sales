@@ -1,9 +1,12 @@
 import hashlib
 from collections import OrderedDict
 from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image
 
 from app.config import Settings, get_settings
 from app.models import (
@@ -24,6 +27,7 @@ class CachedImage:
 
 IMAGE_CACHE: OrderedDict[str, CachedImage] = OrderedDict()
 MAX_IMAGE_CACHE_ITEMS = 100
+IMAGE_CACHE_DIR = Path(__file__).resolve().parents[2] / "runtime" / "roof_images"
 
 
 class SolarService:
@@ -66,76 +70,128 @@ class SolarService:
         lead_id: str,
     ) -> RoofVisualization:
         image_id = _safe_image_id(lead_id)
+        maps_static_warning: str | None = None
 
-        if not self.settings.maps_static_api_key:
+        if self.settings.maps_static_api_key:
+            try:
+                timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    params = {
+                        "center": f"{geocode.latitude},{geocode.longitude}",
+                        "zoom": self.settings.google_maps_static_zoom,
+                        "size": self.settings.google_maps_static_size,
+                        "scale": self.settings.google_maps_static_scale,
+                        "maptype": "satellite",
+                        "format": "png",
+                        "key": self.settings.maps_static_api_key,
+                    }
+                    response = await client.get(self.settings.google_maps_static_url, params=params)
+                    if response.is_success and response.headers.get("content-type", "").startswith("image/"):
+                        content_type = response.headers.get("content-type", "")
+                        _cache_image(
+                            image_id,
+                            CachedImage(
+                                content=response.content,
+                                media_type=content_type.split(";")[0] or "image/png",
+                            ),
+                        )
+                        return RoofVisualization(
+                            roofImageUrl=f"/agent2/roof-image/{image_id}.png",
+                            roofImageSource=RoofImageSource.GOOGLE_MAPS_STATIC,
+                            imageWarning=None,
+                        )
+
+                    maps_static_warning = _maps_static_error_message(response)
+            except httpx.HTTPError:
+                maps_static_warning = "Google Maps Static image request failed"
+        else:
+            maps_static_warning = "Google Maps Static API key missing"
+
+        solar_layer = await self._fetch_solar_rgb_visualization(
+            geocode=geocode,
+            image_id=image_id,
+        )
+        if solar_layer.roofImageUrl:
+            return solar_layer
+
+        return RoofVisualization(
+            roofImageSource=RoofImageSource.UNAVAILABLE,
+            imageWarning=maps_static_warning or solar_layer.imageWarning,
+        )
+
+    async def _fetch_solar_rgb_visualization(
+        self,
+        geocode: GeocodeResult,
+        image_id: str,
+    ) -> RoofVisualization:
+        if not self.settings.google_solar_api_key:
             return RoofVisualization(
                 roofImageSource=RoofImageSource.UNAVAILABLE,
-                imageWarning="Google Maps Static API key missing",
+                imageWarning="Google Solar API key missing",
             )
 
         try:
             timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                params = {
-                    "center": f"{geocode.latitude},{geocode.longitude}",
-                    "zoom": self.settings.google_maps_static_zoom,
-                    "size": self.settings.google_maps_static_size,
-                    "scale": self.settings.google_maps_static_scale,
-                    "maptype": "satellite",
-                    "format": "png",
-                    "key": self.settings.maps_static_api_key,
-                }
-                response = await client.get(self.settings.google_maps_static_url, params=params)
-                image_warning = None
-                if not response.is_success:
-                    image_warning = _maps_static_error_message(response)
-                    fallback_params = {
-                        **params,
-                        "maptype": "roadmap",
-                        "markers": f"color:0x0F4C5C|{geocode.latitude},{geocode.longitude}",
-                    }
-                    fallback_response = await client.get(
-                        self.settings.google_maps_static_url,
-                        params=fallback_params,
-                    )
-                    if fallback_response.is_success:
-                        response = fallback_response
-                        image_warning = f"{image_warning}; using roadmap fallback image"
-                if not response.is_success:
+                layers_response = await client.get(
+                    "https://solar.googleapis.com/v1/dataLayers:get",
+                    params={
+                        "location.latitude": geocode.latitude,
+                        "location.longitude": geocode.longitude,
+                        "radiusMeters": 50,
+                        "pixelSizeMeters": 0.25,
+                        "key": self.settings.google_solar_api_key,
+                    },
+                )
+                if not layers_response.is_success:
                     return RoofVisualization(
                         roofImageSource=RoofImageSource.UNAVAILABLE,
-                        imageWarning=_maps_static_error_message(response),
+                        imageWarning=_solar_data_layer_error_message(layers_response),
                     )
 
-                content_type = response.headers.get("content-type", "")
-                if not content_type.startswith("image/"):
+                payload = layers_response.json()
+                rgb_url = str(payload.get("rgbUrl") or "").strip()
+                if not rgb_url:
                     return RoofVisualization(
                         roofImageSource=RoofImageSource.UNAVAILABLE,
-                        imageWarning=_maps_static_error_message(response),
+                        imageWarning="Google Solar Data Layers did not return an RGB image",
                     )
 
+                image_response = await client.get(
+                    rgb_url,
+                    headers={"X-Goog-Api-Key": self.settings.google_solar_api_key},
+                )
+                if not image_response.is_success:
+                    return RoofVisualization(
+                        roofImageSource=RoofImageSource.UNAVAILABLE,
+                        imageWarning=_solar_data_layer_error_message(image_response),
+                    )
+
+                png_content = _image_bytes_to_png(image_response.content)
                 _cache_image(
                     image_id,
-                    CachedImage(
-                        content=response.content,
-                        media_type=content_type.split(";")[0] or "image/png",
-                    ),
+                    CachedImage(content=png_content, media_type="image/png"),
                 )
                 return RoofVisualization(
                     roofImageUrl=f"/agent2/roof-image/{image_id}.png",
-                    roofImageSource=RoofImageSource.GOOGLE_MAPS_STATIC,
-                    imageWarning=image_warning,
+                    roofImageSource=RoofImageSource.GOOGLE_SOLAR_DATA_LAYER,
+                    imageryDate=_date_payload_to_iso(payload.get("imageryDate")),
                 )
-        except httpx.HTTPError:
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, OSError):
             return RoofVisualization(
                 roofImageSource=RoofImageSource.UNAVAILABLE,
-                imageWarning="Google Maps Static image request failed",
+                imageWarning="Google Solar Data Layers image request failed",
             )
 
     def get_cached_image(self, image_id: str) -> CachedImage | None:
         for key in (image_id, _safe_image_id(image_id)):
             cached = IMAGE_CACHE.get(key)
             if cached is not None:
+                IMAGE_CACHE.move_to_end(key)
+                return cached
+            cached = _load_cached_image(key)
+            if cached is not None:
+                IMAGE_CACHE[key] = cached
                 IMAGE_CACHE.move_to_end(key)
                 return cached
         return None
@@ -386,6 +442,30 @@ def _cache_image(image_id: str, image: CachedImage) -> None:
     IMAGE_CACHE.move_to_end(image_id)
     while len(IMAGE_CACHE) > MAX_IMAGE_CACHE_ITEMS:
         IMAGE_CACHE.popitem(last=False)
+    _store_cached_image(image_id, image)
+
+
+def _store_cached_image(image_id: str, image: CachedImage) -> None:
+    try:
+        safe_id = _safe_image_id(image_id)
+        IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        (IMAGE_CACHE_DIR / f"{safe_id}.bin").write_bytes(image.content)
+        (IMAGE_CACHE_DIR / f"{safe_id}.media").write_text(image.media_type, encoding="utf-8")
+    except OSError:
+        return
+
+
+def _load_cached_image(image_id: str) -> CachedImage | None:
+    try:
+        safe_id = _safe_image_id(image_id)
+        content_path = IMAGE_CACHE_DIR / f"{safe_id}.bin"
+        if not content_path.exists():
+            return None
+        media_path = IMAGE_CACHE_DIR / f"{safe_id}.media"
+        media_type = media_path.read_text(encoding="utf-8").strip() if media_path.exists() else "image/png"
+        return CachedImage(content=content_path.read_bytes(), media_type=media_type or "image/png")
+    except OSError:
+        return None
 
 
 def _maps_static_error_message(response: httpx.Response) -> str:
@@ -393,6 +473,34 @@ def _maps_static_error_message(response: httpx.Response) -> str:
     if text:
         return f"Google Maps Static image unavailable: {text[:220]}"
     return f"Google Maps Static image unavailable: HTTP {response.status_code}"
+
+
+def _solar_data_layer_error_message(response: httpx.Response) -> str:
+    text = response.text.strip()
+    if text:
+        return f"Google Solar Data Layers image unavailable: {text[:220]}"
+    return f"Google Solar Data Layers image unavailable: HTTP {response.status_code}"
+
+
+def _image_bytes_to_png(content: bytes) -> bytes:
+    with Image.open(BytesIO(content)) as image:
+        if image.mode not in {"RGB", "RGBA"}:
+            image = image.convert("RGB")
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
+def _date_payload_to_iso(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        year = int(value["year"])
+        month = int(value["month"])
+        day = int(value["day"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return f"{year:04d}-{month:02d}-{day:02d}"
 
 
 def _image_id_from_url(url: str) -> str:

@@ -7,8 +7,11 @@ import {
   BarChart3,
   CheckCircle2,
   Cpu,
+  Euro,
   FileText,
+  Leaf,
   Mail,
+  MapPin,
   PhoneCall,
   Plus,
   Play,
@@ -21,7 +24,8 @@ import {
   Workflow,
   Zap
 } from "lucide-react";
-import { loadCallRecordings, loadCallTranscripts, loadDashboard, planManagerCommand, runLeadAgent1, runTwilioDefaultCall, runWorkflow, runWorkflowStream } from "./api";
+import { loadCallRecordings, loadCallTranscripts, loadDashboard, planManagerCommand, runLeadAgent1, runLeadQualificationPipeline, runTwilioDefaultCall, runWorkflow, runWorkflowStream, transcribeSpeechmaticsVoice } from "./api";
+import type { Agent1WorkflowRecord } from "./api";
 import type {
   AgentId,
   AgentRunResponse,
@@ -86,8 +90,16 @@ type ManualLeadForm = {
   estimatedKwPeak: string;
 };
 
+type LandingDemoMode = "b2c" | "telegramLead" | "phoneLead" | "coldCall" | "telegramControl";
+
 const defaultCity = "Frankfurt am Main";
 const agent1TestPhoneNumber = "+491631501562";
+const demoMedia = {
+  inquiryVideo: "/assets/demos/inquiry-bot-in-action.mp4",
+  controlVideo: "/assets/demos/control-bot-example.mp4",
+  coldAudio: "/assets/demos/cold-lead-example.m4a",
+  warmAudio: "/assets/demos/warm-lead-example.m4a"
+};
 
 const fallbackSummary: DashboardSummary = {
   kpis: [
@@ -113,16 +125,18 @@ const emptyManualLeadForm: ManualLeadForm = {
 };
 
 function App() {
-  if (window.location.pathname === "/solaria" || window.location.pathname === "/landing") {
+  if (window.location.pathname === "/" || window.location.pathname === "/solaria" || window.location.pathname === "/landing") {
     return <SolariaLandingPage />;
   }
-  if (window.location.pathname === "/demo") return <DemoLandingPage />;
+  if (window.location.pathname === "/lead-hub") return <DashboardPage />;
+  if (window.location.pathname === "/demo") return <SolariaLandingPage />;
   if (window.location.pathname === "/voice") return <VoicePage />;
   if (window.location.pathname === "/agent-log") return <AgentLogPage />;
   return <DashboardPage />;
 }
 
 function SolariaLandingPage() {
+  const [demoMode, setDemoMode] = useState<LandingDemoMode>("b2c");
   const features = [
     {
       icon: Sparkles,
@@ -136,7 +150,7 @@ function SolariaLandingPage() {
     },
     {
       icon: FileText,
-      title: "Proposals in 2 minutes",
+      title: "Proposals in minutes",
       detail: "Branding, components, pricing, and incentives packaged into a customer-ready PDF."
     },
     {
@@ -146,13 +160,18 @@ function SolariaLandingPage() {
     },
     {
       icon: BarChart3,
-      title: "Forecasting & CRM",
+      title: "Forecast & CRM",
       detail: "Pipeline, conversion, and margins at a glance for sales and leadership."
     },
     {
       icon: Zap,
       title: "Integrations",
-      detail: "Accounting, inverter brands, email, calendar, Twilio, and Telegram in one workflow."
+      detail: "Accounting, inverter brands, email, calendar, and CRM workflows in one place."
+    },
+    {
+      icon: MapPin,
+      title: "Europe-wide coverage",
+      detail: "Works across Europe and supports customer conversations in every major European language."
     }
   ];
   const demoPoints = [
@@ -161,89 +180,61 @@ function SolariaLandingPage() {
     "Yield, CO2, and payback in real time",
     "Lead score and sales handoff"
   ];
+  const demoTabs: Array<{ id: LandingDemoMode; label: string; detail: string }> = [
+    { id: "b2c", label: "Roof Quote", detail: "B2C roof analysis" },
+    { id: "telegramLead", label: "Telegram Intake", detail: "Lead capture chat" },
+    { id: "phoneLead", label: "Voice Call", detail: "Speechmatics intake" },
+    { id: "coldCall", label: "Cold Call", detail: "Find, scan, close" },
+    { id: "telegramControl", label: "Agent Control", detail: "Bot steers workflows" }
+  ];
 
   return (
     <main className="solaria-page">
       <header className="solaria-nav">
         <a className="solaria-brand" href="/">
           <Sun size={18} />
-          Solaria
+          SolarPingu
         </a>
         <nav>
-          <a href="#product">Product</a>
-          <a href="#demo">Demo</a>
-          <a href="/demo">Lead Hub</a>
-          <a href="/voice">Voice UI</a>
+          <a href="#produkt">Product</a>
+          <a href="#loesungen">Solutions</a>
+          <a href="#preise">Pricing</a>
+          <a href="/lead-hub#leads">Lead Hub</a>
+          <a className="solaria-nav-cta" href="#loesungen">Book a demo</a>
         </nav>
       </header>
 
       <section className="solaria-hero">
         <div className="solaria-hero-copy">
-          <span className="solaria-pill">
-            <Sparkles size={14} />
-            New: real-time AI lead qualification
-          </span>
           <h1>
             The AI operating system for <span>solar installers</span>
           </h1>
           <p>
-            Plan PV systems, qualify leads automatically, create proposals, and manage projects
-            from one AI-powered platform.
+            Plan PV systems, qualify leads automatically, create proposals, and manage
+            projects across Europe from one AI-native platform, in every major European language.
           </p>
           <div className="solaria-actions">
-            <a className="primary-action" href="/demo">
-              Start demo
+            <a className="primary-action" href="#loesungen">
+              Book a demo
               <ArrowRight size={16} />
             </a>
-            <a className="secondary-action" href="#product">Explore product</a>
+            <a className="secondary-action" href="#produkt">Explore product</a>
           </div>
         </div>
-        <div className="solaria-visual" aria-label="Solaria live workflow preview">
-          <div className="solaria-orbit">
-            <span />
-            <span />
-            <span />
-          </div>
-          <div className="solaria-panel">
-            <div className="solaria-panel-head">
-              <div>
-                <strong>Solar configurator</strong>
-                <small>Step 2 of 4</small>
-              </div>
-              <SunMedium size={22} />
-            </div>
-            <div className="solaria-field">
-              <small>Address</small>
-              <span>10 Mueller Street, Munich 80469</span>
-            </div>
-            <div className="solaria-metrics">
-              <div>
-                <small>Roof area</small>
-                <strong>78 sqm</strong>
-              </div>
-              <div>
-                <small>System size</small>
-                <strong>12.4 kWp</strong>
-              </div>
-            </div>
-            <div className="solaria-score">
-              <span>Lead score</span>
-              <strong>92</strong>
-            </div>
-          </div>
-        </div>
+        <SolariaHeroAnimation />
       </section>
 
       <section className="solaria-logo-band" aria-label="Installer logos">
+        <p>installers trust SolarPingu</p>
         {["SolarTec", "EnerGo", "VoltWorks", "SunFix", "PV Pros", "GreenGrid"].map((name) => (
           <span key={name}>{name}</span>
         ))}
       </section>
 
-      <section id="product" className="solaria-section">
+      <section id="produkt" className="solaria-section">
         <div className="solaria-section-head">
           <p className="eyebrow">Product</p>
-          <h2>One platform. From first lead to inverter commissioning.</h2>
+          <h2>One platform. From first lead to finished installation.</h2>
         </div>
         <div className="solaria-feature-grid">
           {features.map((feature) => {
@@ -259,14 +250,29 @@ function SolariaLandingPage() {
         </div>
       </section>
 
-      <section id="demo" className="solaria-demo-card">
-        <div>
+      <section id="loesungen" className="solaria-demo-card">
+        <div className="solaria-demo-copy">
           <p className="eyebrow">Live demo</p>
           <h2>Try the Solar Lead Hub.</h2>
           <p>
-            See in 60 seconds how a homeowner submits a request and how AI scores it, plans it,
-            and prepares it for your sales team.
+            See in 60 seconds how a homeowner submits a request and how SolarPingu
+            scores it, plans it, and prepares it for your sales team.
           </p>
+          <div className="solaria-demo-tabs" role="tablist" aria-label="Demo scenarios">
+            {demoTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={demoMode === tab.id}
+                className={demoMode === tab.id ? "active" : ""}
+                onClick={() => setDemoMode(tab.id)}
+              >
+                <span>{tab.label}</span>
+                <small>{tab.detail}</small>
+              </button>
+            ))}
+          </div>
           <ul>
             {demoPoints.map((point) => (
               <li key={point}>
@@ -275,27 +281,439 @@ function SolariaLandingPage() {
               </li>
             ))}
           </ul>
-          <a className="primary-action" href="/demo">
-            Open Lead Hub demo
+          <a className="primary-action" href="#loesungen">
+            Start demo
             <ArrowRight size={16} />
           </a>
         </div>
-        <div className="solaria-stats">
-          <article>
-            <strong>18 min</strong>
-            <span>from lead to sales action</span>
-          </article>
-          <article>
-            <strong>4</strong>
-            <span>connected agent channels</span>
-          </article>
-          <article>
-            <strong>24/7</strong>
-            <span>voice and chat intake</span>
-          </article>
+        <SolariaDemoScenarioV2 mode={demoMode} />
+      </section>
+
+      <section id="preise" className="solaria-pricing-tab">
+        <article>
+          <p className="eyebrow">Pricing</p>
+          <h2>
+            For pricing contact{" "}
+            <a href="https://www.linkedin.com/in/alessandro-bonanno-173995358/" target="_blank" rel="noreferrer">
+              us
+            </a>
+            .
+          </h2>
+        </article>
+      </section>
+
+      <section className="solaria-cta">
+        <div>
+          <h2>Ready to close more solar projects?</h2>
+          <p>See in a personal demo how SolarPingu accelerates your sales workflow.</p>
+          <a className="primary-action" href="#loesungen">
+            Start demo
+            <ArrowRight size={16} />
+          </a>
         </div>
       </section>
+
+      <footer className="solaria-footer">
+        <p>(c) {new Date().getFullYear()} SolarPingu - The AI operating system for installers.</p>
+        <nav>
+          <a href="#">Imprint</a>
+          <a href="#">Privacy</a>
+          <a href="#">Contact</a>
+        </nav>
+      </footer>
     </main>
+  );
+}
+
+function SolariaDemoScenarioV2({ mode }: { mode: LandingDemoMode }) {
+  if (mode === "telegramLead") {
+    return (
+      <MediaDemoSurface
+        eyebrow="Inquiry bot"
+        title="Telegram intake in action"
+        detail="Real capture flow from the inquiry bot."
+        videoSrc={demoMedia.inquiryVideo}
+      />
+    );
+  }
+
+  if (mode === "phoneLead") {
+    return (
+      <MediaDemoSurface
+        eyebrow="Voice examples"
+        title="Warm and cold lead calls"
+        detail="Real audio clips from the voice workflow."
+        audioItems={[
+          { label: "Warm lead example", src: demoMedia.warmAudio },
+          { label: "Cold lead example", src: demoMedia.coldAudio }
+        ]}
+      />
+    );
+  }
+
+  if (mode === "coldCall") {
+    return (
+      <MediaDemoSurface
+        eyebrow="Cold lead"
+        title="Outbound call example"
+        detail="Real cold lead audio from the call flow."
+        audioItems={[{ label: "Cold lead example", src: demoMedia.coldAudio }]}
+      />
+    );
+  }
+
+  if (mode === "telegramControl") {
+    return (
+      <MediaDemoSurface
+        eyebrow="Control bot"
+        title="Agent control in Telegram"
+        detail="Real control bot workflow with lead search and offer handoff."
+        videoSrc={demoMedia.controlVideo}
+      />
+    );
+  }
+
+  return (
+    <div className="solaria-demo-surface solaria-configurator">
+      <div className="solaria-config-head">
+        <span><SunMedium size={20} /></span>
+        <div>
+          <strong>Solar configurator</strong>
+          <small>Step 2 of 4</small>
+        </div>
+      </div>
+      <div className="solaria-config-field">
+        <small>Address</small>
+        <span>{solariaAddress}</span>
+      </div>
+      <div className="solaria-config-grid">
+        <div>
+          <small>Roof area</small>
+          <span>78 m2</span>
+        </div>
+        <div>
+          <small>Orientation</small>
+          <span>South-west / 28 deg</span>
+        </div>
+      </div>
+      <div className="solaria-recommendation">
+        <small>Recommendation</small>
+        <strong>12.4 kWp - 9,800 kWh/year - 4.2 t CO2/year</strong>
+      </div>
+    </div>
+  );
+}
+
+function MediaDemoSurface({
+  eyebrow,
+  title,
+  detail,
+  videoSrc,
+  audioItems
+}: {
+  eyebrow: string;
+  title: string;
+  detail: string;
+  videoSrc?: string;
+  audioItems?: Array<{ label: string; src: string }>;
+}) {
+  return (
+    <div className="solaria-demo-surface solaria-media-demo">
+      <div className="solaria-media-copy">
+        <small>{eyebrow}</small>
+        <strong>{title}</strong>
+        <span>{detail}</span>
+      </div>
+      {videoSrc ? (
+        <video controls playsInline preload="metadata" src={videoSrc} />
+      ) : null}
+      {audioItems?.length ? (
+        <div className="solaria-audio-list">
+          {audioItems.map((item) => (
+            <article key={item.src}>
+              <div>
+                <PhoneCall size={16} />
+                <span>{item.label}</span>
+              </div>
+              <audio controls preload="metadata" src={item.src} />
+            </article>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function TelegramDemoHeader({ title, subtitle }: { title: string; subtitle: string }) {
+  return (
+    <div className="telegram-header">
+      <div className="telegram-avatar"><Send size={18} /></div>
+      <div>
+        <strong>{title}</strong>
+        <small>{subtitle}</small>
+      </div>
+    </div>
+  );
+}
+
+function TelegramBubble({ side, time, children }: { side: "bot" | "user"; time: string; children: React.ReactNode }) {
+  return (
+    <div className={`telegram-bubble ${side}`}>
+      <p>{children}</p>
+      <time>{time}</time>
+    </div>
+  );
+}
+
+function SolariaDemoScenario({ mode }: { mode: LandingDemoMode }) {
+  if (mode === "telegramLead") {
+    return (
+      <div className="solaria-demo-surface solaria-telegram-demo">
+        <DemoSurfaceHeader icon={<Send size={20} />} title="Telegram Inquiry Bot" step="Lead captured in chat" />
+        <div className="solaria-chat-thread">
+          <div className="bot">Please choose the language first.</div>
+          <div className="choice-row">
+            <span>Deutsch</span>
+            <span className="active">English</span>
+            <span>Español</span>
+          </div>
+          <div className="bot">
+            You can answer each question by text or voice message. Voice messages are transcribed with Speechmatics.
+          </div>
+          <div className="bot">1. What is your full name?</div>
+          <div className="user">Mr Demo Lead</div>
+          <div className="bot">2. What is your phone number?</div>
+          <div className="user">+4917662355154</div>
+          <div className="bot">3. What is the property address?</div>
+          <div className="user">Am Schnittelberg 14, 65812 Bad Soden</div>
+        </div>
+        <div className="solaria-demo-result">
+          <CheckCircle2 size={16} />
+          <span>Lead added to Solar Lead Hub with English follow-up enabled.</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === "phoneLead") {
+    return (
+      <div className="solaria-demo-surface solaria-phone-demo">
+        <DemoSurfaceHeader icon={<PhoneCall size={20} />} title="Phone Lead" step="Live call intake" />
+        <div className="solaria-call-card">
+          <div className="solaria-call-orb"><PhoneCall size={30} /></div>
+          <div>
+            <strong>Inbound lead call</strong>
+            <span>Speechmatics is transcribing live audio</span>
+          </div>
+          <em>00:42</em>
+        </div>
+        <div className="solaria-transcript">
+          <p><strong>Caller</strong> I want a solar quote for my house in Bad Soden.</p>
+          <p><strong>AI</strong> Great, I found the roof. I will prepare an English proposal.</p>
+          <p><strong>System</strong> Intent: offer request · Lead score: A · Next step: call back</p>
+        </div>
+        <div className="solaria-demo-result">
+          <CheckCircle2 size={16} />
+          <span>Voice is transcribed, qualified, and routed into Agent 1.</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === "telegramControl") {
+    return (
+      <div className="solaria-demo-surface solaria-control-demo">
+        <DemoSurfaceHeader icon={<Bot size={20} />} title="Telegram Control Bot" step="Manager agent" />
+        <div className="solaria-command-box">
+          <small>User command</small>
+          <strong>Prepare leads for next week and then qualify the leads from Frankfurt.</strong>
+        </div>
+        <div className="solaria-todo-board">
+          <div>
+            <span className="done">1</span>
+            <p>Prepare next week's lead queue</p>
+          </div>
+          <div>
+            <span className="active">2</span>
+            <p>Qualify Frankfurt leads</p>
+          </div>
+          <div>
+            <span>3</span>
+            <p>Send final status message</p>
+          </div>
+        </div>
+        <div className="solaria-ephemeral">
+          <Sparkles size={15} />
+          <span>Reasoning messages appear, update, and disappear before the final answer.</span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="solaria-demo-surface solaria-configurator">
+      <div className="solaria-config-head">
+        <span><SunMedium size={20} /></span>
+        <div>
+          <strong>Solar configurator</strong>
+          <small>Step 2 of 4</small>
+        </div>
+      </div>
+      <div className="solaria-config-field">
+        <small>Address</small>
+        <span>{solariaAddress}</span>
+      </div>
+      <div className="solaria-config-grid">
+        <div>
+          <small>Roof area</small>
+          <span>78 m2</span>
+        </div>
+        <div>
+          <small>Orientation</small>
+          <span>South-west / 28 deg</span>
+        </div>
+      </div>
+      <div className="solaria-recommendation">
+        <small>Recommendation</small>
+        <strong>12.4 kWp · 9,800 kWh/year · 4.2 t CO2/year</strong>
+      </div>
+    </div>
+  );
+}
+
+function DemoSurfaceHeader({ icon, title, step }: { icon: React.ReactNode; title: string; step: string }) {
+  return (
+    <div className="solaria-config-head">
+      <span>{icon}</span>
+      <div>
+        <strong>{title}</strong>
+        <small>{step}</small>
+      </div>
+    </div>
+  );
+}
+
+const solariaAddress = "Am Schnittelberg 14, 65812 Bad Soden am Taunus";
+const solariaStepDurations = [3200, 1800, 2600, 2400, 4200, 6000];
+
+function SolariaHeroAnimation() {
+  const [step, setStep] = useState(0);
+  const [typed, setTyped] = useState("");
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      setStep((current) => (current + 1) % solariaStepDurations.length);
+    }, solariaStepDurations[step]);
+    return () => window.clearTimeout(timeoutId);
+  }, [step]);
+
+  useEffect(() => {
+    if (step !== 0) {
+      setTyped("");
+      return;
+    }
+
+    let index = 0;
+    const intervalId = window.setInterval(() => {
+      index += 1;
+      setTyped(solariaAddress.slice(0, index));
+      if (index >= solariaAddress.length) window.clearInterval(intervalId);
+    }, 55);
+    return () => window.clearInterval(intervalId);
+  }, [step]);
+
+  return (
+    <div className="solaria-visual" aria-label="Automated SolarPingu roof analysis">
+      <div className="solaria-browser-bar">
+        <span />
+        <span />
+        <span />
+        <div>
+          <MapPin size={13} />
+          {step === 0 ? "Enter address ..." : solariaAddress}
+        </div>
+        <em>
+          <Sparkles size={13} />
+          AI active
+        </em>
+      </div>
+
+      <div className={`solaria-stage solaria-stage-search ${step === 0 ? "active" : ""}`}>
+        <div>
+          <p><Sparkles size={14} /> Step 1 - Capture address</p>
+          <label>
+            <Search size={18} />
+            <span>{typed}</span>
+            <i />
+          </label>
+          <small>We analyze the roof automatically using satellite imagery.</small>
+        </div>
+      </div>
+
+      <div className={`solaria-stage solaria-stage-roof ${step >= 1 && step <= 3 ? "active" : ""}`}>
+        <img src="/assets/roof-satellite.png" alt="Satellite view of the roof" />
+        {step === 2 ? <div className="solaria-scan-line" /> : null}
+        <img className={step === 3 ? "panels active" : "panels"} src="/assets/roof-panels.png" alt="Roof with planned solar modules" />
+      </div>
+
+      <div className={`solaria-stage solaria-stage-results ${step === 4 ? "active" : ""}`}>
+        <div>
+          <p><Sparkles size={14} /> Analysis complete - {solariaAddress}</p>
+          <h3>Your solar system</h3>
+          <div className="solaria-quality">
+            <span>Lead quality</span>
+            <strong>A - 92%</strong>
+            <i />
+          </div>
+          <div className="solaria-result-grid">
+            <SolariaStat icon={<Sun size={14} />} label="PV size" value="11.6 kWp" />
+            <SolariaStat icon={<Zap size={14} />} label="Annual kWh" value="10,675" />
+            <SolariaStat icon={<Sparkles size={14} />} label="Module" value="29" />
+            <SolariaStat icon={<Euro size={14} />} label="Price" value="20,800 EUR" />
+            <SolariaStat icon={<Euro size={14} />} label="Savings/year" value="2,380 EUR" />
+            <SolariaStat icon={<Leaf size={14} />} label="Payback" value="10 years" />
+          </div>
+        </div>
+      </div>
+
+      <div className={`solaria-stage solaria-stage-call ${step === 5 ? "active" : ""}`}>
+        <div className="solaria-phone-ring">
+          <PhoneCall size={36} />
+        </div>
+        <div className="solaria-agent-bubble">
+          <Bot size={30} />
+          <span>AI agent - SolarPingu</span>
+          <p>
+            "This system could save around <strong>2,380 EUR</strong> per year.
+            Charging your EV with your own solar power adds another <strong>1,534 EUR</strong>."
+          </p>
+        </div>
+      </div>
+
+      <div className="solaria-status-pill">
+        {step === 0 ? <><Search size={14} /> Capturing address ...</> : null}
+        {step === 1 ? <><MapPin size={14} /> Satellite image loaded</> : null}
+        {step === 2 ? <><Sparkles size={14} /> AI is analyzing the roof ...</> : null}
+        {step === 3 ? <><Sparkles size={14} /> 29 modules placed - 11.6 kWp</> : null}
+        {step === 4 ? <><Zap size={14} /> Profitability calculated</> : null}
+        {step === 5 ? <><PhoneCall size={14} /> AI agent is calling the lead ...</> : null}
+      </div>
+
+      <div className="solaria-progress-dots" aria-hidden="true">
+        {solariaStepDurations.map((_, index) => (
+          <span className={index === step ? "active" : ""} key={index} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SolariaStat({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
+  return (
+    <div className="solaria-stat">
+      <small>{icon}{label}</small>
+      <strong>{value}</strong>
+    </div>
   );
 }
 
@@ -305,7 +723,7 @@ function DemoLandingPage() {
       <header className="demo-topbar">
         <strong>PinguSolarAI</strong>
         <nav>
-          <a href="/">Dashboard</a>
+          <a href="/lead-hub">Dashboard</a>
           <a href="/voice">Voice UI</a>
           <a href="/agent-log">Agent Log</a>
         </nav>
@@ -325,7 +743,7 @@ function DemoLandingPage() {
               Open voice control
               <ArrowRight size={16} />
             </a>
-            <a className="secondary-action" href="/#leads">Open lead hub</a>
+            <a className="secondary-action" href="/lead-hub#leads">Open lead hub</a>
           </div>
         </div>
         <div className="demo-signal-board" aria-label="Demo workflow">
@@ -364,7 +782,91 @@ function DemoLandingPage() {
           <p>Roof potential, kWp estimate, profitability, and qualification reason.</p>
         </article>
       </section>
+
+      <section className="demo-cold-call" aria-label="Cold call demo workflow">
+        <div className="demo-cold-call-copy">
+          <p className="eyebrow">Cold Call Demo</p>
+          <h2>Agent finds the lead, scans the roof, then closes the call.</h2>
+          <p>
+            A full outbound sales path: Finder discovers a promising business,
+            Agent 2 checks the roof image and PV potential, then the Call Agent
+            starts the cold call with the qualification context already loaded.
+          </p>
+        </div>
+        <ColdCallDemoSurface />
+      </section>
     </main>
+  );
+}
+
+function ColdCallDemoSurface({ compact = false }: { compact?: boolean }) {
+  const steps = [
+    {
+      id: "01",
+      icon: Search,
+      title: "Lead found",
+      detail: "Aurora Foods GmbH - Bockenheimer Landstrasse 51",
+      metric: "B2B score 91%",
+    },
+    {
+      id: "02",
+      icon: SunMedium,
+      title: "Roof scanned",
+      detail: "Satellite image loaded, 68 panels placed",
+      metric: "27.2 kWp",
+    },
+    {
+      id: "03",
+      icon: PhoneCall,
+      title: "Cold call",
+      detail: "Agent opens with roof savings and asks for the decision maker",
+      metric: "Live",
+    },
+    {
+      id: "04",
+      icon: CheckCircle2,
+      title: "Close",
+      detail: "Consultation booked, offer PDF queued",
+      metric: "Won",
+    },
+  ];
+
+  return (
+    <div className={compact ? "cold-call-demo compact" : "cold-call-demo"}>
+      <div className="cold-call-lead-visual">
+        <img src="/assets/roof-satellite.png" alt="Satellite roof image for Aurora Foods GmbH" />
+        <div className="cold-call-lead-card">
+          <strong>Aurora Foods GmbH</strong>
+          <span>Frankfurt - cold outbound target</span>
+        </div>
+      </div>
+
+      <div className="cold-call-flow">
+        {steps.map((step) => {
+          const Icon = step.icon;
+          return (
+            <article key={step.id}>
+              <span>{step.id}</span>
+              <Icon size={17} />
+              <div>
+                <strong>{step.title}</strong>
+                <p>{step.detail}</p>
+              </div>
+              <em>{step.metric}</em>
+            </article>
+          );
+        })}
+      </div>
+
+      <div className="cold-call-phone">
+        <div className="call-avatar"><PhoneCall size={21} /></div>
+        <div>
+          <strong>Cold call connected</strong>
+          <p>"We found roughly 27 kWp on your roof. The system can pay back in about 8 years. Can I book a 15-minute planning call?"</p>
+        </div>
+        <b>Close: consultation booked</b>
+      </div>
+    </div>
   );
 }
 
@@ -497,10 +999,6 @@ function DashboardPage() {
 
   async function handleStartLead(lead: FinderLead, callDetails: ManualCallDetails) {
     if (startingLeadIds.has(lead.leadId)) return;
-    if (lead.source === "MOCK" && !lead.phone?.trim()) {
-      setError("Manual leads need a phone number for the test call.");
-      return;
-    }
     setStartingLeadIds((current) => new Set(current).add(lead.leadId));
     setLeadNotice(null);
     setError(null);
@@ -715,6 +1213,11 @@ function LeadDetail({
     callGoal: "Confirm solar interest and collect the best email for the estimate.",
     callNotes: "",
   });
+  const [failedImageUrls, setFailedImageUrls] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    setFailedImageUrls(new Set());
+  }, [lead?.leadId]);
 
   if (!lead) {
     return (
@@ -724,15 +1227,24 @@ function LeadDetail({
     );
   }
 
-  const imageUrl = lead.roofImageUrl;
-  const callTarget = callTargetLabel(lead);
-  const requestedManualTarget = lead.source === "MOCK" ? (lead.phone || "Phone missing") : null;
-  const missingManualPhone = lead.source === "MOCK" && !lead.phone?.trim();
+  const imageUrl = leadDisplayImageUrl(lead, failedImageUrls);
+  const requestedManualTarget = lead.phone?.trim() || null;
+  const missingColdPhone = callMode === "cold" && !lead.phone?.trim();
   return (
     <aside className="lead-detail-panel">
       <div className="lead-detail-image">
         {imageUrl ? (
-          <img src={imageUrl} alt={`${lead.businessName} roof image`} />
+          <img
+            src={imageUrl}
+            alt={`${lead.businessName} lead image`}
+            onError={() => {
+              setFailedImageUrls((current) => {
+                const next = new Set(current);
+                next.add(imageUrl);
+                return next;
+              });
+            }}
+          />
         ) : (
           <div className="lead-image-placeholder">No roof image available for this address</div>
         )}
@@ -848,20 +1360,20 @@ function LeadDetail({
             <div className="call-prep-summary">
               <span>Business: {lead.businessName}</span>
               <span>Website: solarpingu.com</span>
-              <span>Target number: {callTarget}</span>
-              <span>Mode: {lead.source === "MOCK" ? "Manual lead number will be called." : "Cost-control mode uses the default test number."}</span>
-              {requestedManualTarget ? <span>Saved manual number: {requestedManualTarget}</span> : null}
+              <span>Target number: {callMode === "cold" ? (requestedManualTarget || "Lead phone missing") : agent1TestPhoneNumber}</span>
+              <span>Mode: {callMode === "cold" ? "Cold-call Twilio account calls the saved lead number." : "Warm-list Twilio account calls the verified Agent 1 test number."}</span>
+              {requestedManualTarget ? <span>Saved lead number: {requestedManualTarget}</span> : null}
             </div>
             <div className="manual-lead-actions">
               <button type="button" className="secondary-action" onClick={() => setShowCallPrep(false)}>
                 Cancel
               </button>
-              <button type="submit" className="primary-action" disabled={starting || missingManualPhone}>
+              <button type="submit" className="primary-action" disabled={starting || missingColdPhone}>
                 {starting ? "Starting..." : `Start ${callMode === "warm" ? "warm" : "cold"} call now`}
               </button>
             </div>
-            {missingManualPhone ? (
-              <p className="call-prep-warning">Add a phone number to the manual lead first.</p>
+            {missingColdPhone ? (
+              <p className="call-prep-warning">Cold calls need the lead phone number. Switch to Warm to call the verified Agent 1 test number.</p>
             ) : null}
           </form>
         ) : null}
@@ -936,6 +1448,15 @@ function transcriptLabel(item: CallTranscriptItem) {
   return "Lead";
 }
 
+function speechmaticsMimeType() {
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+  ];
+  return candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate)) || "";
+}
+
 function VoicePage() {
   const [summary, setSummary] = useState<DashboardSummary>(fallbackSummary);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>("idle");
@@ -958,9 +1479,22 @@ function VoicePage() {
   const standbyBusyRef = useRef(false);
   const standbyEnabledRef = useRef(false);
   const processedLeadIdsRef = useRef<Set<string>>(new Set());
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const voiceStopTimeoutRef = useRef<number | null>(null);
 
   useEffect(() => {
     loadDashboard().then((dashboard) => setSummary(normalizeDashboard(dashboard))).catch((err: Error) => setError(err.message));
+  }, []);
+
+  useEffect(() => () => {
+    if (voiceStopTimeoutRef.current !== null) {
+      window.clearTimeout(voiceStopTimeoutRef.current);
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    voiceStreamRef.current?.getTracks().forEach((track) => track.stop());
   }, []);
 
   useEffect(() => {
@@ -1043,19 +1577,11 @@ function VoicePage() {
     details?: ManualCallDetails,
   ) {
     if (callPipelineLeadIds.has(lead.leadId)) return;
-    if (lead.source === "MOCK" && !lead.phone?.trim()) {
-      setError("Manual leads need a phone number before the voice call can start.");
-      pushChat({
-        role: "manager",
-        text: `${lead.businessName} has no phone number. Add a number to the manual lead.`
-      });
-      return;
-    }
     setCallPipelineLeadIds((current) => new Set(current).add(lead.leadId));
     setError(null);
     activateAgent("ghosting");
     const modeLabel = callMode === "warm" ? "Warm Call" : "Cold Call";
-    const targetLabel = callTargetLabel(lead);
+    const targetLabel = callTargetLabel(lead, callMode);
     setTranscript(`Call Agent is starting a ${modeLabel} for ${lead.businessName}; target number ${targetLabel}.`);
     pushChat({
       role: "manager",
@@ -1093,12 +1619,13 @@ function VoicePage() {
     if (!standbyEnabledRef.current) return;
     const tasks = buildLeadStandbyTasks(lead);
     let agent1Response: AgentRunResponse | null = null;
+    let qualificationRecord: Agent1WorkflowRecord | null = null;
     setManagerTasks(tasks);
     setVoiceMode("standby");
     setCompletedAgentIds([]);
     pushChat({
       role: "manager",
-      text: `Standby picked up ${lead.businessName} and is processing the lead.`,
+      text: `Standby picked up ${lead.businessName} and is processing the lead through the solar qualification pipeline.`,
       links: [{ label: "Open lead", href: `/?leadId=${lead.leadId}#leads` }]
     });
 
@@ -1107,7 +1634,14 @@ function VoicePage() {
       updateManagerTask(index, "running");
       activateAgent(task.agentId);
       setTranscript(task.detail);
-      if (task.action === "standby_follow_up") {
+      if (task.action === "standby_agent2") {
+        qualificationRecord = await runLeadQualificationPipeline(lead.leadId);
+        setSummary((current) => mergeQualifiedLeadRecord(current, qualificationRecord as Agent1WorkflowRecord));
+        setTranscript(
+          `Agent 2 completed solar analysis for ${lead.businessName}: ` +
+          `${qualificationRecord.solar?.estimatedKwPeak?.toFixed?.(1) ?? lead.solar.estimatedKwPeak.toFixed(1)} kWp potential.`
+        );
+      } else if (task.action === "standby_follow_up") {
         agent1Response = await runLeadAgent1(lead);
         setSummary((current) => withAgent1Delivery(current, lead.leadId, agent1Response as AgentRunResponse));
       } else {
@@ -1124,16 +1658,81 @@ function VoicePage() {
     setActiveAgentIds([]);
     setCompletedAgentIds([]);
     setSelectedAgent("orchestrator");
-    setTranscript(`Standby bereit. Lead ${lead.businessName} ist abgearbeitet.`);
+    setTranscript(`Standby ready. Lead ${lead.businessName} has been processed.`);
     setManagerTasks([]);
     pushChat({
       role: "manager",
-      text: agent1Response
-        ? `${lead.businessName} was processed in standby. Agent 1 was started; test mode routes the call to ${agent1TestPhoneNumber}.`
-        : `${lead.businessName} was processed in standby: ${lead.qualified ? "qualified" : "not qualified"}, ${lead.solar.estimatedKwPeak.toFixed(1)} kWp potential.`,
+      text: qualificationRecord
+        ? `${lead.businessName} was processed automatically: Agent 2 ran the Solar API, roof data was enriched, and Agent 1 is ready for follow-up.`
+        : agent1Response
+          ? `${lead.businessName} was processed in standby. Agent 1 was started; test mode routes the call to ${agent1TestPhoneNumber}.`
+          : `${lead.businessName} was processed in standby: ${lead.qualified ? "qualified" : "not qualified"}, ${lead.solar.estimatedKwPeak.toFixed(1)} kWp potential.`,
       links: [
-        { label: "Open lead", href: `/?leadId=${lead.leadId}#leads` },
-        { label: "Dashboard", href: "/#leads" }
+        { label: "Open lead", href: `/lead-hub?leadId=${lead.leadId}#leads` },
+        { label: "Dashboard", href: "/lead-hub#leads" }
+      ]
+    });
+  }
+
+  async function handleQualifyAllLeadsCommand(currentCommand: string) {
+    setManagerTasks(buildQualifyAllLeadsTasks(summary.leads.length));
+    setCompletedAgentIds([]);
+    let workingSummary = summary;
+
+    if (!workingSummary.leads.length) {
+      updateManagerTask(0, "running");
+      activateAgent("finder");
+      const city = cleanExtractedCity(extractCity(currentCommand)) || defaultCity;
+      setTranscript(`No dashboard leads yet. Finder is loading leads for ${city}.`);
+      const response = await runWorkflowStream(city, (event) => {
+        const agentId = agentIdForFinderTrace(event);
+        activateAgent(agentId);
+        setTranscript(formatFinderTrace(event));
+        setManagerTasks((current) => markTraceTaskRunning(current, event, agentId));
+      });
+      workingSummary = normalizeDashboard(response.dashboard);
+      setSummary(workingSummary);
+      completeAgent("finder");
+      updateManagerTask(0, "done");
+    } else {
+      updateManagerTask(0, "done");
+    }
+
+    const leadsToQualify = workingSummary.leads;
+    if (!leadsToQualify.length) {
+      pushChat({ role: "manager", text: "No leads found to qualify." });
+      setTranscript("No leads found to qualify.");
+      return;
+    }
+
+    updateManagerTask(1, "running");
+    activateAgent("agent2");
+    const records: Agent1WorkflowRecord[] = [];
+    for (const [index, lead] of leadsToQualify.entries()) {
+      setTranscript(`Qualifying ${index + 1}/${leadsToQualify.length}: ${lead.businessName}`);
+      const record = await runLeadQualificationPipeline(lead.leadId);
+      records.push(record);
+      setSummary((current) => mergeQualifiedLeadRecord(current, record));
+    }
+    completeAgent("agent2");
+    updateManagerTask(1, "done");
+
+    updateManagerTask(2, "running");
+    activateAgent("ghosting");
+    const refreshed = normalizeDashboard(await loadDashboard());
+    setSummary(refreshed);
+    completeAgent("ghosting");
+    updateManagerTask(2, "done");
+
+    const firstLead = refreshed.leads[0] ?? leadsToQualify[0];
+    const withImages = refreshed.leads.filter((lead) => lead.roofImageUrl).length;
+    setTranscript(`Qualification complete. ${records.length} lead pipelines ran; ${withImages} leads now have roof images.`);
+    pushChat({
+      role: "manager",
+      text: `Done. I started the API qualification pipeline for ${records.length} leads. ${withImages} leads now have roof images in the Lead Hub.`,
+      links: [
+        { label: firstLead ? "Open first lead" : "Open Lead Hub", href: firstLead ? `/lead-hub?leadId=${firstLead.leadId}#leads` : "/lead-hub#leads" },
+        { label: "Lead Hub", href: "/lead-hub#leads" }
       ]
     });
   }
@@ -1176,10 +1775,20 @@ function VoicePage() {
     setVoiceMode("orchestrating");
     setActiveAgentIds([]);
     setCompletedAgentIds([]);
-    setTranscript(`Task Manager interpretiert: "${currentCommand}"`);
+    setTranscript(`Task Manager is interpreting: "${currentCommand}"`);
     setError(null);
     pushChat({ role: "user", text: currentCommand });
     try {
+      if (isQualifyAllLeadsCommand(currentCommand)) {
+        await handleQualifyAllLeadsCommand(currentCommand);
+        setVoiceMode(standbyEnabled ? "standby" : "idle");
+        setActiveAgentIds([]);
+        setCompletedAgentIds([]);
+        setSelectedAgent("orchestrator");
+        setManagerTasks([]);
+        return;
+      }
+
       const leadCallRequest = parseVoiceLeadCallRequest(currentCommand, summary.leads, callPipelineLeadIds);
       if (leadCallRequest) {
         setManagerTasks(buildVoiceLeadCallTasks(leadCallRequest));
@@ -1282,25 +1891,25 @@ function VoicePage() {
       }
       if (asksLeadCount) {
         const firstLead = response.finder.leads?.[0];
-        const leadLink = firstLead ? `/?leadId=${firstLead.leadId}#leads` : "/#leads";
+        const leadLink = firstLead ? `/lead-hub?leadId=${firstLead.leadId}#leads` : "/lead-hub#leads";
         const noun = response.finder.discoveredCount === 1 ? "Lead" : "Leads";
         pushChat({
           role: "manager",
           text: `In ${city}, I found ${response.finder.discoveredCount} ${noun}. ${response.finder.qualifiedCount} are qualified.`,
           links: [
             { label: firstLead ? "Open first lead" : "Open leads", href: leadLink },
-            { label: "Dashboard", href: "/#leads" }
+            { label: "Dashboard", href: "/lead-hub#leads" }
           ]
         });
-        setTranscript(`Antwort bereit: ${response.finder.discoveredCount} Leads in ${city}.`);
+        setTranscript(`Answer ready: ${response.finder.discoveredCount} leads in ${city}.`);
       } else {
         const firstLead = response.finder.leads?.[0];
         pushChat({
           role: "manager",
           text: `Workflow complete: ${response.finder.discoveredCount} leads found, ${response.finder.qualifiedCount} qualified, and ${response.finder.sentToAgent1Count} prepared for Agent 1.`,
           links: [
-            { label: firstLead ? "Open discovered lead" : "Leads in dashboard", href: firstLead ? `/?leadId=${firstLead.leadId}#leads` : "/#leads" },
-            { label: "Open dashboard", href: "/" }
+            { label: firstLead ? "Open discovered lead" : "Leads in dashboard", href: firstLead ? `/lead-hub?leadId=${firstLead.leadId}#leads` : "/lead-hub#leads" },
+            { label: "Open dashboard", href: "/lead-hub" }
           ]
         });
         setTranscript(response.run.message);
@@ -1316,21 +1925,104 @@ function VoicePage() {
       setCompletedAgentIds([]);
       setSelectedAgent("orchestrator");
       setManagerTasks([]);
-      setError(err instanceof Error ? err.message : "Workflow fehlgeschlagen");
+      setError(err instanceof Error ? err.message : "Workflow failed");
       pushChat({
         role: "manager",
-        text: err instanceof Error ? `Fehler: ${err.message}` : "Fehler: Workflow fehlgeschlagen."
+        text: err instanceof Error ? `Error: ${err.message}` : "Error: workflow failed."
       });
       setTranscript("Task Manager could not complete the workflow.");
     }
   }
 
-  function handleVoiceStart() {
+  function stopSpeechmaticsRecording() {
+    if (voiceStopTimeoutRef.current !== null) {
+      window.clearTimeout(voiceStopTimeoutRef.current);
+      voiceStopTimeoutRef.current = null;
+    }
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== "inactive") {
+      recorder.stop();
+    }
+  }
+
+  async function handleVoiceStart() {
+    if (voiceMode === "listening" && mediaRecorderRef.current) {
+      stopSpeechmaticsRecording();
+      return;
+    }
+    if (voiceMode === "transcribing" || voiceMode === "orchestrating") {
+      return;
+    }
+
+    if (navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined") {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mimeType = speechmaticsMimeType();
+        const chunks: BlobPart[] = [];
+        const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+        mediaRecorderRef.current = recorder;
+        voiceStreamRef.current = stream;
+
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) chunks.push(event.data);
+        };
+        recorder.onerror = () => {
+          setVoiceMode("error");
+          setTranscript("Speechmatics recording failed. Check microphone permission.");
+        };
+        recorder.onstop = async () => {
+          if (voiceStopTimeoutRef.current !== null) {
+            window.clearTimeout(voiceStopTimeoutRef.current);
+            voiceStopTimeoutRef.current = null;
+          }
+          mediaRecorderRef.current = null;
+          stream.getTracks().forEach((track) => track.stop());
+          voiceStreamRef.current = null;
+
+          if (!chunks.length) {
+            setVoiceMode("error");
+            setTranscript("No audio was captured.");
+            return;
+          }
+
+          setVoiceMode("transcribing");
+          setTranscript("Speechmatics is transcribing...");
+          try {
+            const audio = new Blob(chunks, { type: mimeType || "audio/webm" });
+            const response = await transcribeSpeechmaticsVoice(audio, "en");
+            const spokenText = response.transcript.trim();
+            setTranscript(spokenText || "No speech text recognized.");
+            if (!spokenText) {
+              setVoiceMode("idle");
+              return;
+            }
+            setCommand(spokenText);
+            await handleRunCommand(spokenText);
+          } catch (err) {
+            setVoiceMode("error");
+            const message = err instanceof Error ? err.message : "Speechmatics transcription failed";
+            setError(message);
+            setTranscript(`Speechmatics error: ${message}`);
+          }
+        };
+
+        setError(null);
+        setVoiceMode("listening");
+        setTranscript("Listening with Speechmatics... speak now, or tap again to stop.");
+        recorder.start();
+        voiceStopTimeoutRef.current = window.setTimeout(() => stopSpeechmaticsRecording(), 7000);
+        return;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Microphone access failed");
+        setTranscript("Speechmatics microphone capture could not start.");
+      }
+    }
+
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
       setVoiceMode("error");
-      setError("Speech input is not supported in this browser.");
+      setError("Speech input is not supported in this browser or microphone access is blocked.");
       setTranscript("Fallback active: type a command and press Run Command.");
       return;
     }
@@ -1538,7 +2230,7 @@ function VoicePage() {
             >
               <input
                 aria-label="Voice command"
-                placeholder="Command an Task Manager..."
+                placeholder="Command to Task Manager..."
                 value={command}
                 onChange={(event) => setCommand(event.target.value)}
                 disabled={voiceMode === "orchestrating"}
@@ -1681,6 +2373,20 @@ function withManualLead(summary: DashboardSummary, lead: FinderLead): DashboardS
   };
 }
 
+function leadDisplayImageUrl(lead: FinderLead, failedUrls: Set<string>): string | null {
+  const candidates = [
+    isWrongRoofFallback(lead) ? null : lead.roofImageUrl,
+    lead.googlePlacePhotoUrl,
+  ].filter((value): value is string => Boolean(value));
+  return candidates.find((url) => !failedUrls.has(url)) ?? null;
+}
+
+function isWrongRoofFallback(lead: FinderLead): boolean {
+  const warning = (lead.vision.warning || "").toLowerCase();
+  return warning.includes("roadmap fallback image")
+    || warning.includes("satellite and hybrid map types are not available");
+}
+
 function withAgent1Delivery(
   summary: DashboardSummary,
   leadId: string,
@@ -1712,6 +2418,64 @@ function withAgent1Delivery(
     recentRuns: [response.run, ...summary.recentRuns.filter((run) => run.runId !== response.run.runId)],
     leads,
   };
+}
+
+function mergeQualifiedLeadRecord(
+  summary: DashboardSummary,
+  record: Agent1WorkflowRecord,
+): DashboardSummary {
+  const recordLead = record.lead ?? {};
+  const solar = record.solar ?? {};
+  const leads = summary.leads.map((lead) => {
+    if (lead.leadId !== record.leadId) return lead;
+    const nextSolar = {
+      ...lead.solar,
+      estimatedKwPeak: numberOrExisting(solar.estimatedKwPeak, lead.solar.estimatedKwPeak),
+      yearlyEnergyKwh: numberOrExisting(solar.yearlyEnergyKwh, lead.solar.yearlyEnergyKwh),
+      panelCount: numberOrExisting(solar.panelCount, lead.solar.panelCount),
+      profitabilityScore: numberOrExisting(solar.profitabilityScore, lead.solar.profitabilityScore),
+      decision: solar.decision ?? lead.solar.decision,
+    };
+    return {
+      ...lead,
+      ...recordLead,
+      leadId: lead.leadId,
+      roofImageUrl: recordLead.roofImageUrl ?? solar.roofImageUrl ?? lead.roofImageUrl,
+      solar: nextSolar,
+      qualified: true,
+      qualificationReason: solar.reasoning ?? record.agent1Qualification?.summary ?? lead.qualificationReason,
+      sentToAgent1: true,
+      agent1Status: "SCHEDULED" as const,
+      agent1Warning: null,
+    };
+  });
+  return {
+    ...summary,
+    leads,
+    kpis: recomputeLeadKpis(summary.kpis, leads),
+  };
+}
+
+function numberOrExisting(value: unknown, existing: number) {
+  return typeof value === "number" && Number.isFinite(value) ? value : existing;
+}
+
+function recomputeLeadKpis(
+  kpis: DashboardSummary["kpis"],
+  leads: FinderLead[],
+): DashboardSummary["kpis"] {
+  const discovered = leads.length;
+  const qualified = leads.filter((lead) => lead.qualified).length;
+  const scheduled = leads.filter((lead) => lead.sentToAgent1 || lead.agent1Status === "SENT" || lead.agent1Status === "SCHEDULED").length;
+  const qualificationRate = discovered ? `${Math.round((qualified / discovered) * 100)}%` : "0%";
+  const closingRate = discovered ? `${Math.round((scheduled / discovered) * 100)}%` : "0%";
+  return kpis.map((kpi) => {
+    if (kpi.label === "Discovered Leads") return { ...kpi, value: String(discovered) };
+    if (kpi.label === "Qualified") return { ...kpi, value: String(qualified), detail: qualificationRate };
+    if (kpi.label === "Scheduled Calls") return { ...kpi, value: String(scheduled) };
+    if (kpi.label === "Closing Rate" && kpi.detail !== "Answered Calls / Leads") return { ...kpi, value: closingRate };
+    return kpi;
+  });
 }
 
 function bumpScheduledCalls(
@@ -1774,7 +2538,7 @@ function buildSwarmAgents(
     {
       id: "orchestrator",
       name: "Task Manager",
-      role: "Interpretiert Voice/Text Command und entscheidet die Route.",
+      role: "Interprets voice/text commands and chooses the route.",
       status: statusFor("orchestrator"),
       step: isActive("orchestrator") ? "Routing command" : "Waiting",
       position: "manager",
@@ -1787,7 +2551,7 @@ function buildSwarmAgents(
     {
       id: "finder",
       name: "Finder Agent",
-      role: "Sucht B2B Leads via Google Places.",
+      role: "Finds B2B leads via Google Places.",
       status: statusFor("finder", summary.warnings.some((item) => item.includes("Places")) ? "blocked" : "idle"),
       step: isActive("finder") ? "Searching Google Places" : "Ready",
       position: "finder",
@@ -1818,8 +2582,8 @@ function buildSwarmAgents(
       step: isActive("agent2") ? "Calculating kWp" : "Models loaded",
       position: "feasibility",
       logs: [
-        "Geocoding Service verbunden",
-        "Solar Service berechnet Potenzial",
+        "Geocoding service connected",
+        "Solar service calculates potential",
         "Decision Service sets the next action"
       ]
     },
@@ -1863,7 +2627,7 @@ function buildManagerTasks(
   const hasQualifiedLeads = summary.leads.some((lead) => lead.qualified);
   return [
     {
-      title: "Command verstehen",
+      title: "Understand command",
       detail: transcript.length > 24
         ? "Manager reads intent, city, target agents, and requested action."
         : "Waiting for speech input or chat command.",
@@ -1906,7 +2670,7 @@ function buildManagerTasks(
       title: "Start Call Agent",
       detail: running
         ? `Call/video/email payload is being prepared; test target is ${agent1TestPhoneNumber}.`
-        : "Call Pipeline bleibt bereit.",
+        : "Call pipeline remains ready.",
       agentId: "ghosting",
       action: "call_pipeline",
       status: running ? "running" : latestRun ? "done" : "queued",
@@ -1940,8 +2704,8 @@ function buildLeadStandbyTasks(lead: FinderLead): ManagerTask[] {
       status: "queued",
     },
     {
-      title: "Call Solar Expert",
-      detail: `Evaluate ${lead.solar.estimatedKwPeak.toFixed(1)} kWp, ${lead.solar.panelCount} panels, and profitability.`,
+      title: "Run solar analysis",
+      detail: `Agent 2 evaluates ${lead.businessName} with the Solar API, roof imagery, yield, and profitability.`,
       agentId: "agent2",
       action: "standby_agent2",
       status: "queued",
@@ -1979,7 +2743,7 @@ function buildVoiceLeadCallTasks(request: VoiceLeadCallRequest): ManagerTask[] {
     },
     {
       title: `Start ${modeLabel}`,
-      detail: `Call Agent startet den ${modeLabel} mit Lead-Kontext und Voice-Notiz.`,
+      detail: `Call Agent starts the ${modeLabel} with lead context and the voice note.`,
       agentId: "ghosting",
       action: "voice_custom_call",
       status: "queued",
@@ -1987,10 +2751,38 @@ function buildVoiceLeadCallTasks(request: VoiceLeadCallRequest): ManagerTask[] {
   ];
 }
 
+function buildQualifyAllLeadsTasks(currentLeadCount: number): ManagerTask[] {
+  return [
+    {
+      title: currentLeadCount ? "Use dashboard leads" : "Find leads first",
+      detail: currentLeadCount
+        ? `${currentLeadCount} existing leads are selected for qualification.`
+        : "No dashboard leads yet, so Finder loads leads before qualification.",
+      agentId: currentLeadCount ? "orchestrator" : "finder",
+      action: currentLeadCount ? "select_all_leads" : "finder",
+      status: "queued",
+    },
+    {
+      title: "Run API qualification",
+      detail: "Agent 2 / Agent 1 offer workflow evaluates every lead and fetches roof images.",
+      agentId: "agent2",
+      action: "qualify_all_leads",
+      status: "queued",
+    },
+    {
+      title: "Refresh Lead Hub",
+      detail: "Lead Hub is refreshed so roof images and updated solar scores are visible.",
+      agentId: "ghosting",
+      action: "refresh_leads",
+      status: "queued",
+    },
+  ];
+}
+
 function normalizeManagerTasks(tasks: ManagerTaskPlanItem[]): ManagerTask[] {
   const normalized = tasks.map((task) => ({
-    title: task.title || "Manager Task",
-    detail: task.detail || "Task wird abgearbeitet.",
+    title: englishStageText(task.title || "Manager Task"),
+    detail: englishStageText(task.detail || "Task is being processed."),
     agentId: normalizeSwarmAgentId(task.agentId),
     action: task.action || task.agentId,
     status: "queued" as const,
@@ -1998,6 +2790,30 @@ function normalizeManagerTasks(tasks: ManagerTaskPlanItem[]): ManagerTask[] {
   return normalized.length
     ? normalized
     : buildManagerTasks(fallbackSummary, "idle", "Manager is waiting for a command.");
+}
+
+function isQualifyAllLeadsCommand(command: string) {
+  const normalized = normalizeForVoiceMatch(command);
+  const mentionsLead = normalized.includes("lead");
+  const wantsQualification = [
+    "qualify",
+    "qualified",
+    "qualification",
+    "qualifiz",
+    "qualifiziere",
+    "qualifizieren",
+    "bewerte",
+    "bewerten",
+  ].some((token) => normalized.includes(token));
+  const allLeads = [
+    "the leads",
+    "all leads",
+    "alle leads",
+    "jeden lead",
+    "saemtliche leads",
+    "samtliche leads",
+  ].some((token) => normalized.includes(token));
+  return mentionsLead && wantsQualification && allLeads;
 }
 
 function withTelegramTask(tasks: ManagerTask[], command: string): ManagerTask[] {
@@ -2106,8 +2922,9 @@ function nextCallableLead(leads: FinderLead[], busyLeadIds: Set<string>) {
   );
 }
 
-function callTargetLabel(lead: FinderLead) {
-  return lead.source === "MOCK" && lead.phone?.trim() ? lead.phone.trim() : agent1TestPhoneNumber;
+function callTargetLabel(lead: FinderLead, callMode: CallMode = "cold") {
+  if (callMode === "warm") return agent1TestPhoneNumber;
+  return lead.phone?.trim() || "Lead phone missing";
 }
 
 function normalizeForVoiceMatch(value: string) {
@@ -2151,8 +2968,33 @@ function formatFinderTrace(event: FinderTraceEvent): string {
   const parts = [event.step];
   if (event.businessName) parts.push(event.businessName);
   if (event.address) parts.push(event.address);
-  const context = parts.join(" · ");
-  return event.detail ? `${context}: ${event.detail}` : context;
+  const context = parts.map(englishStageText).join(" - ");
+  return event.detail ? `${context}: ${englishStageText(event.detail)}` : context;
+}
+
+function englishStageText(value: string): string {
+  return value
+    .replace(/Command verstehen/gi, "Understand command")
+    .replace(/Finder Agent aufrufen/gi, "Call Finder Agent")
+    .replace(/Solar Experten Agent aufrufen/gi, "Call Solar Expert Agent")
+    .replace(/Qualification pruefen/gi, "Check qualification")
+    .replace(/Call Agent starten/gi, "Start Call Agent")
+    .replace(/Ersten Lead auswaehlen/gi, "Select first lead")
+    .replace(/Twilio Testcall starten/gi, "Start Twilio test call")
+    .replace(/Task Manager interpretiert/gi, "Task Manager is interpreting")
+    .replace(/Antwort bereit/gi, "Answer ready")
+    .replace(/Fehler: Workflow fehlgeschlagen\.?/gi, "Error: workflow failed.")
+    .replace(/Workflow fehlgeschlagen/gi, "Workflow failed")
+    .replace(/Manager liest Intent, Stadt und Ziel-Agenten aus:/gi, "Manager reads intent, city, and target agents:")
+    .replace(/Task Manager nimmt den ersten vorhandenen Dashboard-Lead als Kontext\./gi, "Task Manager uses the first available dashboard lead as context.")
+    .replace(/Finder sucht und zaehlt passende Solar-Leads in/gi, "Finder searches and counts matching solar leads in")
+    .replace(/Agent 2 bewertet Dachbild, kWp, Profitabilitaet und Entscheidung\./gi, "Agent 2 evaluates roof image, kWp, profitability, and decision.")
+    .replace(/Qualification prueft Lead-Daten, Verkaufsreife und Prioritaet\./gi, "Qualification checks lead data, sales readiness, and priority.")
+    .replace(/Call Agent startet die Call-, Video- und E-Mail-Pipeline fuer Agent 1\./gi, "Call Agent starts the call, video, and email pipeline for Agent 1.")
+    .replace(/Call Agent startet den Call mit Lead-Kontext; angerufen wird nur die Default-Testnummer\./gi, "Call Agent starts the call with lead context; only the default test number is dialed.")
+    .replace(/Call Agent startet den (Warm Call|Cold Call) mit Lead-Kontext und Voice-Notiz\./gi, "Call Agent starts the $1 with lead context and the voice note.")
+    .replace(/Call Pipeline bleibt bereit\./gi, "Call pipeline remains ready.")
+    .replace(/Task wird abgearbeitet\./gi, "Task is being processed.");
 }
 
 function markTraceTaskRunning(
@@ -2358,7 +3200,14 @@ function cleanExtractedCity(value?: string | null) {
   return cleaned.length > 1 ? cleaned : null;
 }
 
-createRoot(document.getElementById("root")!).render(
+const rootElement = document.getElementById("root")!;
+const rootWindow = window as Window & typeof globalThis & {
+  __pinguSolarRoot?: ReturnType<typeof createRoot>;
+};
+const root = rootWindow.__pinguSolarRoot ?? createRoot(rootElement);
+rootWindow.__pinguSolarRoot = root;
+
+root.render(
   <React.StrictMode>
     <App />
   </React.StrictMode>

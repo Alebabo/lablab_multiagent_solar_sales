@@ -1,0 +1,10 @@
+.env
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+pytest_tmp_run_all
+tmp_pytest
+runtime
+app/runtime
+tests

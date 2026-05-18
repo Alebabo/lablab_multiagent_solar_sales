@@ -44,13 +44,14 @@ class ManagerPlannerService:
                 {
                     "role": "system",
                     "content": (
-                        "Du bist der Manager Agent von SolarPingu Voice Swarm. "
-                        "Leite aus einem deutschen Voice- oder Chat-Command kompakte "
-                        "Tasks fuer ein Solar-Lead-Automation-Backend ab. Antworte nur "
-                        "als JSON-Objekt mit command, city, intent, answerMode und tasks. "
-                        "tasks ist eine Liste aus title, detail, agentId, action. "
-                        "Erlaubte agentId-Werte: orchestrator, finder, qualification, "
-                        "agent2, ghosting. answerMode ist direct oder workflow."
+                        "You are the Manager Agent for SolarPingu Voice Swarm. "
+                        "The user command may be German or English. Derive compact "
+                        "tasks for a solar lead automation backend, but always write "
+                        "all task titles and task details in English. Reply only as a "
+                        "JSON object with command, city, intent, answerMode, and tasks. "
+                        "tasks is a list of title, detail, agentId, action. "
+                        "Allowed agentId values: orchestrator, finder, qualification, "
+                        "agent2, ghosting. answerMode is direct or workflow."
                     ),
                 },
                 {"role": "user", "content": command},
@@ -102,14 +103,14 @@ def build_fallback_plan(command: str) -> ManagerCommandPlan:
     lead_count = is_lead_count_question(command)
     tasks = [
         ManagerTaskPlanItem(
-            title="Command verstehen",
-            detail=f"Manager liest Intent, Stadt und Ziel-Agenten aus: {city}.",
+            title="Understand command",
+            detail=f"Manager extracts intent, city, and target agents from the command: {city}.",
             agentId="orchestrator",
             action="plan",
         ),
         ManagerTaskPlanItem(
-            title="Finder Agent aufrufen",
-            detail=f"Finder sucht und zaehlt passende Solar-Leads in {city}.",
+            title="Run Finder Agent",
+            detail=f"Finder searches for and counts matching solar leads in {city}.",
             agentId="finder",
             action="finder",
         ),
@@ -118,20 +119,20 @@ def build_fallback_plan(command: str) -> ManagerCommandPlan:
         tasks.extend(
             [
                 ManagerTaskPlanItem(
-                    title="Solar Experten Agent aufrufen",
-                    detail="Agent 2 bewertet Dachbild, kWp, Profitabilitaet und Entscheidung.",
+                    title="Run Solar Expert Agent",
+                    detail="Agent 2 evaluates roof imagery, kWp potential, profitability, and decision.",
                     agentId="agent2",
                     action="agent2",
                 ),
                 ManagerTaskPlanItem(
-                    title="Qualification pruefen",
-                    detail="Qualification prueft Lead-Daten, Verkaufsreife und Prioritaet.",
+                    title="Check qualification",
+                    detail="Qualification checks lead data, sales readiness, and priority.",
                     agentId="qualification",
                     action="qualification",
                 ),
                 ManagerTaskPlanItem(
-                    title="Call Agent starten",
-                    detail="Call Agent startet die Call-, Video- und E-Mail-Pipeline fuer Agent 1.",
+                    title="Start Call Agent",
+                    detail="Call Agent starts the call, video, and email pipeline for Agent 1.",
                     agentId="ghosting",
                     action="call_pipeline",
                 ),
@@ -154,14 +155,14 @@ def build_call_next_lead_plan(command: str) -> ManagerCommandPlan:
         answerMode="direct",
         tasks=[
             ManagerTaskPlanItem(
-                title="Ersten Lead auswaehlen",
-                detail="Task Manager nimmt den ersten vorhandenen Dashboard-Lead als Kontext.",
+                title="Select first lead",
+                detail="Task Manager uses the first available dashboard lead as context.",
                 agentId="orchestrator",
                 action="select_next_lead",
             ),
             ManagerTaskPlanItem(
-                title="Twilio Testcall starten",
-                detail="Call Agent startet den Call mit Lead-Kontext; angerufen wird nur die Default-Testnummer.",
+                title="Start Twilio test call",
+                detail="Call Agent starts the call with lead context; only the default test number is called.",
                 agentId="ghosting",
                 action="call_next_lead",
             ),
@@ -204,10 +205,43 @@ def is_call_next_lead_command(command: str) -> bool:
 
 def _normalize_task(task: dict[str, Any]) -> ManagerTaskPlanItem:
     title = str(task.get("title") or task.get("name") or "Manager Task").strip()[:90]
-    detail = str(task.get("detail") or task.get("description") or "Task wird abgearbeitet.").strip()[:280]
+    detail = str(task.get("detail") or task.get("description") or "Task is being processed.").strip()[:280]
+    title = _english_task_text(title, is_title=True)
+    detail = _english_task_text(detail, is_title=False)
     agent_id = _normalize_agent_id(str(task.get("agentId") or task.get("agent_id") or "orchestrator"))
     action = str(task.get("action") or agent_id).strip().lower()[:50] or agent_id
     return ManagerTaskPlanItem(title=title, detail=detail, agentId=agent_id, action=action)
+
+
+def _english_task_text(value: str, *, is_title: bool) -> str:
+    replacements = {
+        "Command verstehen": "Understand command",
+        "Befehl verstehen": "Understand command",
+        "Finder Agent aufrufen": "Run Finder Agent",
+        "Solar Experten Agent aufrufen": "Run Solar Expert Agent",
+        "Qualification pruefen": "Check qualification",
+        "Qualification prüfen": "Check qualification",
+        "Call Agent starten": "Start Call Agent",
+        "Ersten Lead auswaehlen": "Select first lead",
+        "Ersten Lead auswählen": "Select first lead",
+        "Twilio Testcall starten": "Start Twilio test call",
+        "Task wird abgearbeitet.": "Task is being processed.",
+    }
+    if value in replacements:
+        return replacements[value]
+    if is_title:
+        lower = value.lower()
+        if "command" in lower and any(token in lower for token in ("verstehen", "lesen", "analys")):
+            return "Understand command"
+        if "finder" in lower and any(token in lower for token in ("aufrufen", "start", "suchen", "suche")):
+            return "Run Finder Agent"
+        if any(token in lower for token in ("solar exper", "agent 2", "agent2")):
+            return "Run Solar Expert Agent"
+        if any(token in lower for token in ("qualification", "qualifizierung", "pruefen", "prüfen")):
+            return "Check qualification"
+        if "call agent" in lower or "twilio" in lower:
+            return "Start Call Agent"
+    return value
 
 
 def _normalize_agent_id(value: str) -> str:

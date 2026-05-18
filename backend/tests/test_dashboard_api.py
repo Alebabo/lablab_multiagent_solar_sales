@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app import main
+from app.services import agent1_workflow
 from app.models import (
     Agent1DeliveryStatus,
     BusinessLeadSource,
@@ -222,6 +223,57 @@ def test_agent1_offer_workflow_creates_offer_handoff_and_pdf(monkeypatch, tmp_pa
     assert handoff.json()["offer"]["leadId"] == "AGENT1-OFFER-TEST"
     assert pdf.status_code == 200
     assert pdf.content.startswith(b"%PDF")
+
+
+def test_offer_pdf_prefers_roof_image_over_places_photo(monkeypatch) -> None:
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    def fake_load_offer_image(image_url, solar):
+        calls.append((image_url, solar))
+        return {
+            "width": 1,
+            "height": 1,
+            "colors": 3,
+            "colorSpace": b"/DeviceRGB",
+            "data": b"\x78\x9c\x63\x60\x60\x60\x00\x00\x00\x04\x00\x01",
+            "filter": b"/FlateDecode",
+            "decodeParms": b"/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 1 >> ",
+        }
+
+    monkeypatch.setattr(agent1_workflow, "_load_offer_image", fake_load_offer_image)
+    pdf = agent1_workflow.render_offer_pdf_bytes(
+        {
+            "lead": {
+                "leadId": "IMG-TEST",
+                "businessName": "Image Test",
+                "address": "Roof Street 1",
+                "googlePlacePhotoUrl": "/places/photo?name=places/demo/photos/facade",
+                "roofImageUrl": "/agent2/roof-image/roof-real.png",
+            },
+            "solar": {
+                "roofImageUrl": "/agent2/roof-image/solar-roof.png",
+                "formattedAddress": "Roof Street 1",
+                "latitude": 50.1,
+                "longitude": 8.6,
+            },
+            "offer": {
+                "offerId": "OFF-IMG",
+                "packageName": "SolarPingu Home PV Package",
+                "systemSizeKwp": 12.0,
+                "yearlyEnergyKwh": 11000,
+                "annualSavingsEstimate": 2400,
+                "paybackYears": 9.5,
+                "priceRange": {"min": 22000, "max": 28000, "currency": "EUR"},
+                "solutions": ["Phone qualification and appointment coordination by Agent 1."],
+                "assumptions": ["Estimated annual production: 11000 kWh."],
+                "nextSteps": ["Validate roof and consumption data."],
+            },
+        }
+    )
+
+    assert calls[0][0] == "/agent2/roof-image/roof-real.png"
+    assert b"/Im1 Do" in pdf
+    assert b"SolarPingu Proposal" in pdf
 
 
 def test_orchestrator_workflow_runs_finder(monkeypatch, tmp_path) -> None:
@@ -775,18 +827,28 @@ def test_telegram_control_detects_named_and_due_lead_actions() -> None:
         "scope": "one",
         "name": "Alessandro",
         "intent": "agent1_offer",
+        "callMode": "cold",
     }
     assert main._telegram_parse_lead_action("rufe den lead von gestern an") == {
         "type": "start_recent",
         "scope": "one",
         "when": "yesterday",
         "intent": "call",
+        "callMode": "cold",
     }
     assert main._telegram_parse_lead_action("starte alle Leads die morgen faellig sind") == {
         "type": "start_due",
         "scope": "all",
         "due": "tomorrow",
         "intent": "agent1_offer",
+        "callMode": "cold",
+    }
+    assert main._telegram_parse_lead_action("cold calle Alex") == {
+        "type": "start_named",
+        "scope": "one",
+        "name": "Alex",
+        "intent": "call",
+        "callMode": "cold",
     }
 
 

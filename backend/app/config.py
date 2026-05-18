@@ -41,10 +41,15 @@ class Settings(BaseSettings):
     twilio_auth_token: str | None = None
     twilio_phone_number_sid: str | None = None
     twilio_from_number: str | None = None
+    twilio_cold_account_sid: str | None = None
+    twilio_cold_auth_token: str | None = None
+    twilio_cold_phone_number_sid: str | None = None
+    twilio_cold_from_number: str | None = None
     twilio_to_number: str | None = None
     twilio_public_base_url: str | None = None
     twilio_allow_real_manual_calls: bool = True
     twilio_record_calls: bool = False
+    twilio_enable_media_stream: bool = False
     twilio_voice_language: str = "en-US"
     twilio_voice_name: str = "Polly.Joanna"
     telegram_bot_token: str | None = None

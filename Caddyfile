@@ -1,0 +1,8 @@
+{$APP_DOMAIN::80} {
+    encode gzip zstd
+
+    @backend path /agent1.1* /agent2* /agents* /api* /call-agent* /dashboard* /finder* /health* /manager* /orchestrator* /places* /twilio* /webhooks*
+
+    reverse_proxy @backend backend:8000
+    reverse_proxy frontend:80
+}

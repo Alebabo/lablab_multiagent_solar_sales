@@ -7,5 +7,10 @@ dist/
 *.tsbuildinfo
 .env
 localtunnel.log
+localtunnel.*.log
+*.tar.gz
 backend/runtime/
+backend/app/runtime/
 voice-page-export.zip
+
+.vercel
