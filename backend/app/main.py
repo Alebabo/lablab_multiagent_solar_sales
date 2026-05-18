@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import httpx
 import websockets
@@ -1149,6 +1150,13 @@ async def _telegram_handle_callback(chat_id: str, callback_data: str) -> dict[st
             )
             return {"ok": True, "ignored": "stale_answer_callback", "currentStep": current_step}
         return await _telegram_formula_step(chat_id, session, value)
+    if callback_data.startswith("advisor:wish:"):
+        value = callback_data.removeprefix("advisor:wish:")
+        lang = str(session.get("lang") or "de")
+        if session.get("mode") != "solar_advisor":
+            await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address"))
+            return {"ok": True, "ignored": "advisor_wish_without_session"}
+        return await _telegram_solar_advisor_step(chat_id, session, value, {}, lang)
     if callback_data.startswith("lead:"):
         return await _telegram_handle_lead_shortcut(chat_id, callback_data)
     return {"ok": True, "ignored": "unknown_callback"}
@@ -1278,10 +1286,6 @@ async def _telegram_solar_advisor_step(
     user: dict[str, object] | None,
     lang: str,
 ) -> dict[str, object]:
-    if session.get("locked"):
-        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_locked"))
-        return {"ok": True, "status": "solar_advisor_locked"}
-
     data = session.setdefault("data", {})
     if not isinstance(data, dict):
         data = {}
@@ -1293,18 +1297,46 @@ async def _telegram_solar_advisor_step(
         return {"ok": True, "status": "solar_advisor_empty"}
 
     if step == "address":
-        data["address"] = cleaned
+        verified_address = await _telegram_verify_advisor_address(cleaned)
+        if not verified_address:
+            await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_address_not_found"))
+            return {"ok": True, "status": "solar_advisor_address_not_found"}
+        data["address"] = verified_address
         session["currentStep"] = "wish"
         _save_telegram_session(chat_id, session)
-        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_wish"))
+        await _telegram_send_message(
+            chat_id,
+            _telegram_text(lang, "advisor_ask_wish"),
+            reply_markup=_telegram_advisor_wish_markup(lang),
+        )
         return {"ok": True, "status": "solar_advisor_address_saved"}
 
-    data["wish"] = cleaned
-    data["userName"] = _telegram_user_name(user or {})
-    session["currentStep"] = "running"
+    if step == "wish":
+        data["wish"] = _telegram_advisor_wish_label(cleaned, lang)
+        data["userName"] = _telegram_user_name(user or {})
+        session["currentStep"] = "appointment"
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_appointment"))
+        return {"ok": True, "status": "solar_advisor_wish_saved"}
+
+    if step == "appointment":
+        appointment = _telegram_parse_appointment(cleaned)
+        if appointment is None:
+            await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_appointment_invalid"))
+            return {"ok": True, "status": "solar_advisor_appointment_invalid"}
+        data["appointmentIso"] = appointment.isoformat()
+        data["appointmentText"] = cleaned
+        session["currentStep"] = "running"
+        _save_telegram_session(chat_id, session)
+        await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_running"))
+        return await _telegram_run_solar_advisor(chat_id, session, lang)
+
+    if step == "done":
+        return await _telegram_start_solar_advisor(chat_id, session, lang, cleaned)
+
     _save_telegram_session(chat_id, session)
-    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_running"))
-    return await _telegram_run_solar_advisor(chat_id, session, lang)
+    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address"))
+    return {"ok": True, "status": "solar_advisor_reset_needed"}
 
 
 async def _telegram_run_solar_advisor(
@@ -1315,6 +1347,7 @@ async def _telegram_run_solar_advisor(
     data = session.get("data") if isinstance(session.get("data"), dict) else {}
     address = str(data.get("address") or "").strip()
     wish = str(data.get("wish") or "").strip()
+    appointment_iso = str(data.get("appointmentIso") or "").strip()
     if not address:
         session["currentStep"] = "address"
         _save_telegram_session(chat_id, session)
@@ -1345,15 +1378,21 @@ async def _telegram_run_solar_advisor(
         if image_url:
             await _telegram_send_photo(chat_id, image_url, _telegram_text(lang, "advisor_roof_caption"))
         await _telegram_send_message(chat_id, _telegram_format_solar_advisor_result(decision, vision, wish, lang))
+        calendar_url = _telegram_google_calendar_url(decision.formattedAddress, wish, appointment_iso)
+        if calendar_url:
+            await _telegram_send_message(
+                chat_id,
+                f"{_telegram_text(lang, 'advisor_calendar_ready')}\n{calendar_url}",
+            )
     except Exception as exc:
         session["currentStep"] = "address"
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_failed"))
         return {"ok": False, "status": "solar_advisor_failed", "error": str(exc)}
 
-    session.update({"locked": True, "mode": "solar_advisor", "currentStep": "locked"})
+    session.update({"mode": "solar_advisor", "currentStep": "done"})
     _save_telegram_session(chat_id, session)
-    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_done_locked"))
+    await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_done"))
     return {"ok": True, "status": "solar_advisor_completed", "leadId": decision.leadId}
 
 
@@ -1372,6 +1411,157 @@ def _telegram_wish_objections(wish: str) -> list[str]:
     if any(token in lowered for token in ("denkmalschutz", "shadow", "schatten", "tree", "baum")):
         objections.append("roof constraint")
     return objections[:8]
+
+
+async def _telegram_verify_advisor_address(address: str) -> str | None:
+    cleaned = address.strip()
+    if len(cleaned) < 8:
+        return None
+    if settings.use_mock_places or not settings.google_places_api_key:
+        geocode = await geocoding_service.geocode_address(cleaned)
+        if _telegram_enum_value(geocode.dataSource).endswith("MOCK"):
+            return None
+        return geocode.formattedAddress
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(settings.external_api_timeout_seconds)) as client:
+            response = await client.post(
+                settings.google_places_text_search_url,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": settings.google_places_api_key,
+                    "X-Goog-FieldMask": "places.id,places.formattedAddress,places.location",
+                },
+                json={
+                    "textQuery": cleaned,
+                    "languageCode": "de",
+                    "regionCode": "DE",
+                    "maxResultCount": 1,
+                },
+            )
+            response.raise_for_status()
+            places = response.json().get("places") or []
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        return None
+
+    if not places:
+        return None
+    formatted = str(places[0].get("formattedAddress") or "").strip()
+    return formatted or cleaned
+
+
+def _telegram_advisor_wish_markup(lang: str) -> dict[str, object]:
+    if lang == "de":
+        rows = [
+            [("Speicher", "battery"), ("Wallbox", "ev_charger")],
+            [("Max. Ersparnis", "savings"), ("Schnelle Montage", "fast_install")],
+            [("Budget pruefen", "budget"), ("Nur Beratung", "consultation")],
+        ]
+    else:
+        rows = [
+            [("Battery", "battery"), ("EV charger", "ev_charger")],
+            [("Max savings", "savings"), ("Fast install", "fast_install")],
+            [("Check budget", "budget"), ("Advice only", "consultation")],
+        ]
+    return {
+        "inline_keyboard": [
+            [{"text": label, "callback_data": f"advisor:wish:{value}"} for label, value in row]
+            for row in rows
+        ]
+    }
+
+
+def _telegram_advisor_wish_label(value: str, lang: str) -> str:
+    labels = {
+        "de": {
+            "battery": "Batteriespeicher",
+            "ev_charger": "Wallbox",
+            "savings": "maximale Ersparnis",
+            "fast_install": "schnelle Montage",
+            "budget": "Budget pruefen",
+            "consultation": "erstmal Beratung",
+        },
+        "en": {
+            "battery": "battery storage",
+            "ev_charger": "EV charger",
+            "savings": "maximum savings",
+            "fast_install": "fast installation",
+            "budget": "budget check",
+            "consultation": "advice first",
+        },
+    }
+    return labels.get(lang, labels["en"]).get(value, value)
+
+
+def _telegram_parse_appointment(text: str) -> datetime | None:
+    cleaned = text.strip().lower()
+    berlin = ZoneInfo("Europe/Berlin")
+    now = datetime.now(berlin)
+    time_matches = re.findall(r"\b([01]?\d|2[0-3])(?::|\.| uhr ?)([0-5]\d)?\b", cleaned)
+    hour = int(time_matches[-1][0]) if time_matches else 10
+    minute = int(time_matches[-1][1] or 0) if time_matches else 0
+
+    date_match = re.search(r"\b([0-3]?\d)\.([01]?\d)(?:\.(\d{2,4}))?\b", cleaned)
+    if date_match:
+        day = int(date_match.group(1))
+        month = int(date_match.group(2))
+        year_text = date_match.group(3)
+        year = int(year_text) if year_text else now.year
+        if year < 100:
+            year += 2000
+        try:
+            candidate = datetime(year, month, day, hour, minute, tzinfo=berlin)
+        except ValueError:
+            return None
+        if candidate < now:
+            try:
+                candidate = candidate.replace(year=candidate.year + 1)
+            except ValueError:
+                return None
+        return candidate
+
+    if "morgen" in cleaned or "tomorrow" in cleaned:
+        return (now + timedelta(days=1)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+    iso_match = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", cleaned)
+    if iso_match:
+        try:
+            return datetime(
+                int(iso_match.group(1)),
+                int(iso_match.group(2)),
+                int(iso_match.group(3)),
+                hour,
+                minute,
+                tzinfo=berlin,
+            )
+        except ValueError:
+            return None
+    return None
+
+
+def _telegram_google_calendar_url(address: str, wish: str, appointment_iso: str) -> str | None:
+    if not appointment_iso:
+        return None
+    try:
+        start = datetime.fromisoformat(appointment_iso)
+    except ValueError:
+        return None
+    end = start + timedelta(minutes=30)
+    start_utc = start.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    end_utc = end.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    details = (
+        "Follow-up Call mit einem SolarPingu Agenten. "
+        f"Adresse: {address}. Wunsch: {wish or 'Solarberatung'}."
+    )
+    params = {
+        "action": "TEMPLATE",
+        "text": "SolarPingu Follow-up Call",
+        "dates": f"{start_utc}/{end_utc}",
+        "details": details,
+        "location": "Google Meet / Telefon",
+    }
+    query = "&".join(f"{key}={quote(value, safe='')}" for key, value in params.items())
+    return f"https://calendar.google.com/calendar/render?{query}"
 
 
 def _telegram_user_name(user: dict[str, object]) -> str:
@@ -3290,11 +3480,14 @@ def _telegram_text(lang: str, key: str) -> str:
             "kill_switch_done": "STOPP ist aktiv. Ich habe die laufende Telegram-Session beendet und ignoriere alte Buttons. Starte neu mit /start, /new oder /voice.",
             "kill_switch_idle": "STOPP ist aktiv. Starte neu mit /start, /new oder /voice.",
             "advisor_ask_address": "Hi! Sende bitte deine genaue Adresse fuer die Solar-Analyse. Text oder Sprachnachricht geht beides.",
-            "advisor_ask_wish": "Danke. Was ist dir wichtig? Zum Beispiel Speicher, Wallbox, Budget, schnelle Installation oder nur maximale Ersparnis. Du kannst auch einfach 'weiter' senden.",
+            "advisor_ask_wish": "Danke. Was ist dir wichtig? Waehle bitte eine Option aus.",
+            "advisor_ask_appointment": "Wann passt dir ein 30-minuetiger Follow-up-Call mit einem SolarPingu Agenten? Beispiel: morgen 10:00 oder 24.05. 15:30.",
+            "advisor_appointment_invalid": "Den Termin konnte ich nicht lesen. Bitte sende ihn z.B. als morgen 10:00 oder 24.05. 15:30.",
+            "advisor_address_not_found": "Ich konnte diese Adresse nicht sicher bei Google Places finden. Bitte sende die vollstaendige Adresse mit Strasse, Hausnummer, PLZ und Ort.",
             "advisor_running": "Alles klar, ich pruefe jetzt Dachbild, Solar API und Featherless Dachcheck.",
             "advisor_roof_caption": "Dachbild aus der Solar-Analyse.",
-            "advisor_done_locked": "Diese Anfrage ist abgeschlossen. Fuer diesen Telegram-User ist der Bot jetzt gesperrt. Mit /reset kannst du eine neue Test-Anfrage starten.",
-            "advisor_locked": "Diese Anfrage wurde bereits abgeschlossen und ist fuer diesen Telegram-User gesperrt. Mit /reset startest du eine neue Test-Anfrage.",
+            "advisor_calendar_ready": "Hier ist dein Google-Calendar-Termin fuer den Follow-up-Call:",
+            "advisor_done": "Fertig. Du kannst mit /new direkt eine weitere Anfrage starten.",
             "advisor_failed": "Die Analyse ist gerade fehlgeschlagen. Bitte pruefe die Adresse und sende sie noch einmal.",
         },
         "en": {
@@ -3323,11 +3516,14 @@ def _telegram_text(lang: str, key: str) -> str:
             "kill_switch_done": "STOP is active. I ended the current Telegram session and will ignore old buttons. Restart with /start, /new, or /voice.",
             "kill_switch_idle": "STOP is active. Restart with /start, /new, or /voice.",
             "advisor_ask_address": "Hi! Please send your exact address for the solar analysis. Text and voice messages both work.",
-            "advisor_ask_wish": "Thanks. What matters to you? Battery, EV charger, budget, fast install, or maximum savings. You can also send 'continue'.",
+            "advisor_ask_wish": "Thanks. What is important to you? Please choose one option.",
+            "advisor_ask_appointment": "When would a 30-minute follow-up call with a SolarPingu agent work for you? Example: tomorrow 10:00 or 24.05. 15:30.",
+            "advisor_appointment_invalid": "I could not read that appointment. Please send it like tomorrow 10:00 or 24.05. 15:30.",
+            "advisor_address_not_found": "I could not reliably find that address with Google Places. Please send the full address with street, house number, postcode, and city.",
             "advisor_running": "Got it. I am checking the roof image, Solar API, and Featherless roof analysis now.",
             "advisor_roof_caption": "Roof image from the solar analysis.",
-            "advisor_done_locked": "This request is complete. This Telegram user is now locked. Use /reset to start a new test request.",
-            "advisor_locked": "This request was already completed and this Telegram user is locked. Use /reset to start a new test request.",
+            "advisor_calendar_ready": "Here is your Google Calendar event for the follow-up call:",
+            "advisor_done": "Done. You can start another request with /new.",
             "advisor_failed": "The analysis failed just now. Please check the address and send it again.",
         },
         "it": {
