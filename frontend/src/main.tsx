@@ -137,6 +137,7 @@ function App() {
 
 function SolariaLandingPage() {
   const [demoMode, setDemoMode] = useState<LandingDemoMode>("b2c");
+  const [isTelegramMenuOpen, setIsTelegramMenuOpen] = useState(false);
   const features = [
     {
       icon: Sparkles,
@@ -192,7 +193,7 @@ function SolariaLandingPage() {
     <main className="solaria-page">
       <header className="solaria-nav">
         <a className="solaria-brand" href="/">
-          <Sun size={18} />
+          <img src="/assets/solar-pingu-logo.png" alt="" aria-hidden="true" />
           SolarPingu
         </a>
         <nav>
@@ -206,6 +207,25 @@ function SolariaLandingPage() {
 
       <section className="solaria-hero">
         <div className="solaria-hero-copy">
+          <div className="solaria-powered-by" aria-label="Powered by Speechmatics, Featherless.ai, Google DeepMind, and Vultr">
+            <span>Powered by</span>
+            <div>
+              <span className="solaria-powered-brand">
+                <img src="/assets/speechmatics-logo.svg" alt="" aria-hidden="true" />
+                <strong>Speechmatics</strong>
+              </span>
+              <span className="solaria-powered-brand">
+                <img src="/assets/brands/featherless.png" alt="" aria-hidden="true" />
+                <strong>Featherless.ai</strong>
+              </span>
+              <span className="solaria-powered-brand wide">
+                <img src="/assets/brands/google-deepmind.svg" alt="Google DeepMind" />
+              </span>
+              <span className="solaria-powered-brand">
+                <img src="/assets/brands/vultr.svg" alt="Vultr" />
+              </span>
+            </div>
+          </div>
           <h1>
             The AI operating system for <span>solar installers</span>
           </h1>
@@ -304,6 +324,7 @@ function SolariaLandingPage() {
 
       <section className="solaria-cta">
         <div>
+          <img className="solaria-cta-logo" src="/assets/solar-pingu-logo.png" alt="Solar Pingu" />
           <h2>Ready to close more solar projects?</h2>
           <p>See in a personal demo how SolarPingu accelerates your sales workflow.</p>
           <a className="primary-action" href="#loesungen">
@@ -314,91 +335,115 @@ function SolariaLandingPage() {
       </section>
 
       <footer className="solaria-footer">
-        <p>(c) {new Date().getFullYear()} SolarPingu - The AI operating system for installers.</p>
+        <p>
+          <img src="/assets/solar-pingu-logo.png" alt="" aria-hidden="true" />
+          (c) {new Date().getFullYear()} SolarPingu - The AI operating system for installers.
+        </p>
         <nav>
           <a href="#">Imprint</a>
           <a href="#">Privacy</a>
           <a href="#">Contact</a>
         </nav>
       </footer>
+
+      <div className={`solaria-telegram-shortcuts ${isTelegramMenuOpen ? "open" : ""}`}>
+        <div className="solaria-telegram-menu" id="telegram-shortcuts-menu" role="menu">
+          <a href="https://t.me/solarpingudemo_bot" target="_blank" rel="noreferrer" role="menuitem">
+            <span>Open in Telegram</span>
+            <small>@solarpingudemo_bot</small>
+          </a>
+          <a href="https://web.telegram.org/k/#@solarpingudemo_bot" target="_blank" rel="noreferrer" role="menuitem">
+            <span>Open in browser</span>
+            <small>web.telegram.org</small>
+          </a>
+        </div>
+        <button
+          type="button"
+          aria-label="Open Telegram bot shortcuts"
+          aria-expanded={isTelegramMenuOpen}
+          aria-controls="telegram-shortcuts-menu"
+          onClick={() => setIsTelegramMenuOpen((current) => !current)}
+        >
+          <img src="/assets/brands/telegram.svg" alt="" aria-hidden="true" />
+          <span>Demo bot</span>
+        </button>
+      </div>
     </main>
   );
 }
 
 function SolariaDemoScenarioV2({ mode }: { mode: LandingDemoMode }) {
-  if (mode === "telegramLead") {
-    return (
-      <MediaDemoSurface
-        eyebrow="Inquiry bot"
-        title="Telegram intake in action"
-        detail="Real capture flow from the inquiry bot."
-        videoSrc={demoMedia.inquiryVideo}
-      />
-    );
-  }
-
-  if (mode === "phoneLead") {
-    return (
-      <MediaDemoSurface
-        eyebrow="Voice examples"
-        title="Warm and cold lead calls"
-        detail="Real audio clips from the voice workflow."
-        audioItems={[
-          { label: "Warm lead example", src: demoMedia.warmAudio },
-          { label: "Cold lead example", src: demoMedia.coldAudio }
-        ]}
-      />
-    );
-  }
-
-  if (mode === "coldCall") {
-    return (
-      <MediaDemoSurface
-        eyebrow="Cold lead"
-        title="Outbound call example"
-        detail="Real cold lead audio from the call flow."
-        audioItems={[{ label: "Cold lead example", src: demoMedia.coldAudio }]}
-      />
-    );
-  }
-
-  if (mode === "telegramControl") {
-    return (
-      <MediaDemoSurface
-        eyebrow="Control bot"
-        title="Agent control in Telegram"
-        detail="Real control bot workflow with lead search and offer handoff."
-        videoSrc={demoMedia.controlVideo}
-      />
-    );
-  }
-
   return (
-    <div className="solaria-demo-surface solaria-configurator">
-      <div className="solaria-config-head">
-        <span><SunMedium size={20} /></span>
-        <div>
-          <strong>Solar configurator</strong>
-          <small>Step 2 of 4</small>
+    <div className="solaria-demo-stack">
+      <div className={`solaria-demo-panel ${mode === "b2c" ? "active" : ""}`} aria-hidden={mode !== "b2c"}>
+        <div className="solaria-demo-surface solaria-configurator">
+          <div className="solaria-config-head">
+            <span><SunMedium size={20} /></span>
+            <div>
+              <strong>Solar configurator</strong>
+              <small>Step 2 of 4</small>
+            </div>
+          </div>
+          <div className="solaria-config-field">
+            <small>Address</small>
+            <span>{solariaAddress}</span>
+          </div>
+          <div className="solaria-config-grid">
+            <div>
+              <small>Roof area</small>
+              <span>78 m2</span>
+            </div>
+            <div>
+              <small>Orientation</small>
+              <span>South-west / 28 deg</span>
+            </div>
+          </div>
+          <div className="solaria-recommendation">
+            <small>Recommendation</small>
+            <strong>12.4 kWp - 9,800 kWh/year - 4.2 t CO2/year</strong>
+          </div>
         </div>
       </div>
-      <div className="solaria-config-field">
-        <small>Address</small>
-        <span>{solariaAddress}</span>
+
+      <div className={`solaria-demo-panel ${mode === "telegramLead" ? "active" : ""}`} aria-hidden={mode !== "telegramLead"}>
+        <MediaDemoSurface
+          eyebrow="Inquiry bot"
+          title="Telegram intake in action"
+          detail="Real capture flow from the inquiry bot."
+          videoSrc={demoMedia.inquiryVideo}
+          autoPlayVideo
+        />
       </div>
-      <div className="solaria-config-grid">
-        <div>
-          <small>Roof area</small>
-          <span>78 m2</span>
-        </div>
-        <div>
-          <small>Orientation</small>
-          <span>South-west / 28 deg</span>
-        </div>
+
+      <div className={`solaria-demo-panel ${mode === "phoneLead" ? "active" : ""}`} aria-hidden={mode !== "phoneLead"}>
+        <MediaDemoSurface
+          eyebrow="Voice examples"
+          title="Warm and cold lead calls"
+          detail="Real audio clips from the voice workflow."
+          audioItems={[
+            { label: "Warm lead example", src: demoMedia.warmAudio },
+            { label: "Cold lead example", src: demoMedia.coldAudio }
+          ]}
+        />
       </div>
-      <div className="solaria-recommendation">
-        <small>Recommendation</small>
-        <strong>12.4 kWp - 9,800 kWh/year - 4.2 t CO2/year</strong>
+
+      <div className={`solaria-demo-panel ${mode === "coldCall" ? "active" : ""}`} aria-hidden={mode !== "coldCall"}>
+        <MediaDemoSurface
+          eyebrow="Cold lead"
+          title="Outbound call example"
+          detail="Real cold lead audio from the call flow."
+          audioItems={[{ label: "Cold lead example", src: demoMedia.coldAudio }]}
+        />
+      </div>
+
+      <div className={`solaria-demo-panel ${mode === "telegramControl" ? "active" : ""}`} aria-hidden={mode !== "telegramControl"}>
+        <MediaDemoSurface
+          eyebrow="Control bot"
+          title="Agent control in Telegram"
+          detail="Real control bot workflow with lead search and offer handoff."
+          videoSrc={demoMedia.controlVideo}
+          autoPlayVideo
+        />
       </div>
     </div>
   );
@@ -409,12 +454,14 @@ function MediaDemoSurface({
   title,
   detail,
   videoSrc,
+  autoPlayVideo = false,
   audioItems
 }: {
   eyebrow: string;
   title: string;
   detail: string;
   videoSrc?: string;
+  autoPlayVideo?: boolean;
   audioItems?: Array<{ label: string; src: string }>;
 }) {
   return (
@@ -425,7 +472,15 @@ function MediaDemoSurface({
         <span>{detail}</span>
       </div>
       {videoSrc ? (
-        <video controls playsInline preload="metadata" src={videoSrc} />
+        <video
+          controls
+          playsInline
+          muted={autoPlayVideo}
+          autoPlay={autoPlayVideo}
+          loop={autoPlayVideo}
+          preload={autoPlayVideo ? "auto" : "metadata"}
+          src={videoSrc}
+        />
       ) : null}
       {audioItems?.length ? (
         <div className="solaria-audio-list">
@@ -721,7 +776,10 @@ function DemoLandingPage() {
   return (
     <main className="demo-page">
       <header className="demo-topbar">
-        <strong>PinguSolarAI</strong>
+        <strong>
+          <img src="/assets/solar-pingu-logo.png" alt="" aria-hidden="true" />
+          PinguSolarAI
+        </strong>
         <nav>
           <a href="/lead-hub">Dashboard</a>
           <a href="/voice">Voice UI</a>
@@ -1026,11 +1084,12 @@ function DashboardPage() {
         </div>
         <div className="top-actions">
           <button
-            className="icon-button"
+            className="agent-backend-tab"
             onClick={() => window.location.assign("/voice")}
-            title="Go to voice control"
-            aria-label="Go to voice control"
+            title="to Agent backend"
+            aria-label="to Agent backend"
           >
+            <span>to Agent backend</span>
             <ArrowRight size={20} />
           </button>
         </div>
@@ -2383,8 +2442,7 @@ function leadDisplayImageUrl(lead: FinderLead, failedUrls: Set<string>): string 
 
 function isWrongRoofFallback(lead: FinderLead): boolean {
   const warning = (lead.vision.warning || "").toLowerCase();
-  return warning.includes("roadmap fallback image")
-    || warning.includes("satellite and hybrid map types are not available");
+  return warning.includes("roadmap fallback image");
 }
 
 function withAgent1Delivery(

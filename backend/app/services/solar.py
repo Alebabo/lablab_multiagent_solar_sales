@@ -72,40 +72,14 @@ class SolarService:
         image_id = _safe_image_id(lead_id)
         maps_static_warning: str | None = None
 
-        if self.settings.maps_static_api_key:
-            try:
-                timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    params = {
-                        "center": f"{geocode.latitude},{geocode.longitude}",
-                        "zoom": self.settings.google_maps_static_zoom,
-                        "size": self.settings.google_maps_static_size,
-                        "scale": self.settings.google_maps_static_scale,
-                        "maptype": "satellite",
-                        "format": "png",
-                        "key": self.settings.maps_static_api_key,
-                    }
-                    response = await client.get(self.settings.google_maps_static_url, params=params)
-                    if response.is_success and response.headers.get("content-type", "").startswith("image/"):
-                        content_type = response.headers.get("content-type", "")
-                        _cache_image(
-                            image_id,
-                            CachedImage(
-                                content=response.content,
-                                media_type=content_type.split(";")[0] or "image/png",
-                            ),
-                        )
-                        return RoofVisualization(
-                            roofImageUrl=f"/agent2/roof-image/{image_id}.png",
-                            roofImageSource=RoofImageSource.GOOGLE_MAPS_STATIC,
-                            imageWarning=None,
-                        )
-
-                    maps_static_warning = _maps_static_error_message(response)
-            except httpx.HTTPError:
-                maps_static_warning = "Google Maps Static image request failed"
-        else:
-            maps_static_warning = "Google Maps Static API key missing"
+        maps_static = await self.fetch_maps_static_visualization(
+            geocode=geocode,
+            image_id=image_id,
+            maptype=self.settings.google_maps_static_maptype,
+        )
+        if maps_static.roofImageUrl:
+            return maps_static
+        maps_static_warning = maps_static.imageWarning
 
         solar_layer = await self._fetch_solar_rgb_visualization(
             geocode=geocode,
@@ -119,10 +93,93 @@ class SolarService:
             imageWarning=maps_static_warning or solar_layer.imageWarning,
         )
 
+    async def fetch_maps_static_visualization(
+        self,
+        geocode: GeocodeResult,
+        image_id: str,
+        maptype: str | None = None,
+    ) -> RoofVisualization:
+        if not self.settings.maps_static_api_key:
+            return RoofVisualization(
+                roofImageSource=RoofImageSource.UNAVAILABLE,
+                imageWarning="Google Maps Static API key missing",
+            )
+
+        try:
+            timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                params = {
+                    "center": f"{geocode.latitude},{geocode.longitude}",
+                    "zoom": self.settings.google_maps_static_zoom,
+                    "size": self.settings.google_maps_static_size,
+                    "scale": self.settings.google_maps_static_scale,
+                    "maptype": maptype or self.settings.google_maps_static_maptype,
+                    "format": "png",
+                    "key": self.settings.maps_static_api_key,
+                }
+                response = await client.get(self.settings.google_maps_static_url, params=params)
+                if response.is_success and response.headers.get("content-type", "").startswith("image/"):
+                    content_type = response.headers.get("content-type", "")
+                    safe_id = _safe_image_id(image_id)
+                    _cache_image(
+                        safe_id,
+                        CachedImage(
+                            content=response.content,
+                            media_type=content_type.split(";")[0] or "image/png",
+                        ),
+                    )
+                    return RoofVisualization(
+                        roofImageUrl=f"/agent2/roof-image/{safe_id}.png",
+                        roofImageSource=RoofImageSource.GOOGLE_MAPS_STATIC,
+                        imageWarning=None,
+                    )
+
+                return RoofVisualization(
+                    roofImageSource=RoofImageSource.UNAVAILABLE,
+                    imageWarning=_maps_static_error_message(response),
+                )
+        except httpx.HTTPError:
+            return RoofVisualization(
+                roofImageSource=RoofImageSource.UNAVAILABLE,
+                imageWarning="Google Maps Static image request failed",
+            )
+
+    async def fetch_satellite_visualization(
+        self,
+        geocode: GeocodeResult,
+        image_id: str,
+        radius_meters: int = 50,
+    ) -> RoofVisualization:
+        satellite = await self.fetch_maps_static_visualization(
+            geocode=geocode,
+            image_id=image_id,
+            maptype="satellite",
+        )
+        if satellite.roofImageUrl:
+            return satellite
+
+        solar_layer = await self._fetch_solar_rgb_visualization(
+            geocode=geocode,
+            image_id=image_id,
+            radius_meters=radius_meters,
+        )
+        if solar_layer.roofImageUrl:
+            return RoofVisualization(
+                roofImageUrl=solar_layer.roofImageUrl,
+                roofImageSource=solar_layer.roofImageSource,
+                imageryDate=solar_layer.imageryDate,
+                imageWarning=satellite.imageWarning,
+            )
+        return RoofVisualization(
+            roofImageSource=RoofImageSource.UNAVAILABLE,
+            imageWarning=satellite.imageWarning or solar_layer.imageWarning,
+        )
+
     async def _fetch_solar_rgb_visualization(
         self,
         geocode: GeocodeResult,
         image_id: str,
+        radius_meters: int = 50,
     ) -> RoofVisualization:
         if not self.settings.google_solar_api_key:
             return RoofVisualization(
@@ -138,7 +195,7 @@ class SolarService:
                     params={
                         "location.latitude": geocode.latitude,
                         "location.longitude": geocode.longitude,
-                        "radiusMeters": 50,
+                        "radiusMeters": radius_meters,
                         "pixelSizeMeters": 0.25,
                         "key": self.settings.google_solar_api_key,
                     },

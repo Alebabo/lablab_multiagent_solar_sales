@@ -34,6 +34,7 @@ from app.models import (
     FinderLead,
     FinderRunResponse,
     FinderSolarSummary,
+    GeocodeResult,
     HealthResponse,
     LeadType,
     ManagerCommandPlan,
@@ -117,6 +118,16 @@ orchestrator_service = OrchestratorService(
     finder_service=business_finder_service,
     agent1_service=agent1_service,
     lead_normalizer=lead_normalizer,
+)
+
+TELEGRAM_PANEL_RENDER_PROMPT = (
+    "Meticulously place a dense, professional array of modern monocrystalline solar panels onto the white masked "
+    "areas. The solar panel grids should follow the exact pitch and geometry of the individual roof planes. All "
+    "unmasked areas, including the vertical street names 'Am Schnittelberg', the house numbers, the Google Maps "
+    "logo, all text labels, surrounding trees, the parked car, and neighboring building details (specifically house "
+    "22, which keeps its original, smaller solar panels), must remain perfectly preserved, legible, and unchanged. "
+    "The lighting should be clear, bright daylight, creating detailed, realistic reflections on the new solar panel "
+    "glass surfaces."
 )
 twilio_call_sessions: dict[str, dict[str, object]] = {}
 call_transcripts: list[dict[str, object]] = []
@@ -1124,6 +1135,7 @@ async def _telegram_handle_callback(chat_id: str, callback_data: str) -> dict[st
             return {"ok": True, "ignored": "unknown_language"}
         if session.get("mode") != "language":
             session["lang"] = selected_lang
+            session["languageConfirmed"] = True
             _save_telegram_session(chat_id, session)
             await _telegram_send_message(
                 chat_id,
@@ -1131,6 +1143,23 @@ async def _telegram_handle_callback(chat_id: str, callback_data: str) -> dict[st
                 reply_markup=_telegram_question_markup(selected_lang, str(session.get("currentStep") or "")),
             )
             return {"ok": True, "status": "language_set", "lang": selected_lang}
+        next_mode = str(session.get("nextMode") or "intake")
+        if next_mode == "solar_advisor":
+            initial_address = str(session.get("initialAddress") or "").strip() or None
+            return await _telegram_start_solar_advisor(chat_id, session, selected_lang, initial_address)
+        if next_mode == "voice_control":
+            session.update(
+                {
+                    "mode": "voice_control",
+                    "currentStep": "command",
+                    "lang": selected_lang,
+                    "languageConfirmed": True,
+                    "killSwitch": False,
+                }
+            )
+            _save_telegram_session(chat_id, session)
+            await _telegram_send_message(chat_id, _telegram_text(selected_lang, "voice_control_ready"))
+            return {"ok": True, "status": "voice_control_ready", "lang": selected_lang}
         return await _telegram_start_intake_after_language(chat_id, session, selected_lang)
     if callback_data.startswith("answer:"):
         parts = callback_data.split(":", 2)
@@ -1200,6 +1229,8 @@ async def _telegram_handle_message(
         return await _telegram_voice_control_step(chat_id, session, command_arg or text, lang)
 
     if command in {"/voice", "/manager"}:
+        if not session.get("languageConfirmed"):
+            return await _telegram_start_language_selection(chat_id, session, lang, next_mode="voice_control")
         session.update({"mode": "voice_control", "currentStep": "command", "killSwitch": False})
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "voice_control_ready"))
@@ -1207,13 +1238,19 @@ async def _telegram_handle_message(
             return await _telegram_voice_control_step(chat_id, session, command_arg, lang)
         return {"ok": True, "status": "voice_control_ready", "lang": lang}
     if command in {"/reset", "/new"}:
-        return await _telegram_start_solar_advisor(chat_id, session, lang)
+        return await _telegram_start_language_selection(chat_id, session, lang, next_mode="solar_advisor")
     if command == "/start" and command_arg:
         if command_arg.upper().startswith(("L-", "TG-", "ADDR-")):
             return await _telegram_start_existing_lead(chat_id, session, command_arg)
-        return await _telegram_start_solar_advisor(chat_id, session, lang, command_arg)
+        return await _telegram_start_language_selection(
+            chat_id,
+            session,
+            lang,
+            next_mode="solar_advisor",
+            initial_address=command_arg,
+        )
     if command == "/start":
-        return await _telegram_start_solar_advisor(chat_id, session, lang)
+        return await _telegram_start_language_selection(chat_id, session, lang, next_mode="solar_advisor")
     if command == "/help":
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "help"), reply_markup=_telegram_language_keyboard())
@@ -1228,10 +1265,7 @@ async def _telegram_handle_message(
         )
         return {"ok": True, "status": "language_menu_sent"}
     if command == "/formula":
-        session = _telegram_language_selection_session(lang)
-        _save_telegram_session(chat_id, session)
-        await _telegram_send_message(chat_id, _telegram_text(lang, "choose_language"), reply_markup=_telegram_language_keyboard())
-        return {"ok": True, "status": "language_selection_started", "lang": lang}
+        return await _telegram_start_language_selection(chat_id, session, lang, next_mode="intake")
     if command == "/finalize":
         return await _telegram_finalize(chat_id, session)
 
@@ -1239,10 +1273,30 @@ async def _telegram_handle_message(
     if session.get("mode") == "language":
         selected_lang = _telegram_language_from_text(text)
         if selected_lang:
+            next_mode = str(session.get("nextMode") or "intake")
+            if next_mode == "solar_advisor":
+                initial_address = str(session.get("initialAddress") or "").strip() or None
+                return await _telegram_start_solar_advisor(chat_id, session, selected_lang, initial_address)
+            if next_mode == "voice_control":
+                session.update(
+                    {
+                        "mode": "voice_control",
+                        "currentStep": "command",
+                        "lang": selected_lang,
+                        "languageConfirmed": True,
+                        "killSwitch": False,
+                    }
+                )
+                _save_telegram_session(chat_id, session)
+                await _telegram_send_message(chat_id, _telegram_text(selected_lang, "voice_control_ready"))
+                return {"ok": True, "status": "voice_control_ready", "lang": selected_lang}
             return await _telegram_start_intake_after_language(chat_id, session, selected_lang)
-        session = _telegram_new_intake_session(lang)
-        _save_telegram_session(chat_id, session)
-        return await _telegram_formula_step(chat_id, session, text)
+        await _telegram_send_message(
+            chat_id,
+            _telegram_text(lang, "choose_language"),
+            reply_markup=_telegram_language_keyboard(),
+        )
+        return {"ok": True, "status": "language_selection_required", "lang": lang}
     if session.get("mode") == "intake":
         return await _telegram_formula_step(chat_id, session, text)
     if session.get("mode") == "messenger":
@@ -1267,6 +1321,7 @@ async def _telegram_start_solar_advisor(
             "mode": "solar_advisor",
             "currentStep": "address",
             "lang": lang,
+            "languageConfirmed": True,
             "data": {},
             "killSwitch": False,
             "locked": False,
@@ -1277,6 +1332,25 @@ async def _telegram_start_solar_advisor(
         return await _telegram_solar_advisor_step(chat_id, session, initial_address.strip(), {}, lang)
     await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address"))
     return {"ok": True, "status": "solar_advisor_started", "lang": lang}
+
+
+async def _telegram_start_language_selection(
+    chat_id: str,
+    session: dict[str, object],
+    lang: str,
+    *,
+    next_mode: str,
+    initial_address: str | None = None,
+) -> dict[str, object]:
+    session.clear()
+    session.update(_telegram_language_selection_session(lang, next_mode=next_mode, initial_address=initial_address))
+    _save_telegram_session(chat_id, session)
+    await _telegram_send_message(
+        chat_id,
+        _telegram_text(lang, "choose_language"),
+        reply_markup=_telegram_language_keyboard(),
+    )
+    return {"ok": True, "status": "language_selection_started", "lang": lang, "nextMode": next_mode}
 
 
 async def _telegram_solar_advisor_step(
@@ -1344,17 +1418,21 @@ async def _telegram_run_solar_advisor(
     session: dict[str, object],
     lang: str,
 ) -> dict[str, object]:
+    typing_task = asyncio.create_task(_telegram_keep_typing(chat_id))
+    thoughts = _TelegramEphemeralThoughts(chat_id)
     data = session.get("data") if isinstance(session.get("data"), dict) else {}
     address = str(data.get("address") or "").strip()
     wish = str(data.get("wish") or "").strip()
     appointment_iso = str(data.get("appointmentIso") or "").strip()
     if not address:
+        await _telegram_stop_typing_task(typing_task)
         session["currentStep"] = "address"
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_ask_address"))
         return {"ok": False, "status": "solar_advisor_missing_address"}
 
     try:
+        await thoughts.show("Using google ai studio")
         decision = await evaluation_service.evaluate(
             AddressEvaluationRequest(
                 address=address,
@@ -1372,11 +1450,28 @@ async def _telegram_run_solar_advisor(
             longitude=decision.longitude,
             source=BusinessLeadSource.MOCK,
         )
-        roof_image = solar_service.get_cached_image_for_url(decision.roofImageUrl)
+        telegram_roof = await solar_service.fetch_satellite_visualization(
+            GeocodeResult(
+                inputAddress=address,
+                formattedAddress=decision.formattedAddress,
+                latitude=decision.latitude,
+                longitude=decision.longitude,
+                placeId=decision.placeId,
+            ),
+            f"{decision.leadId}-telegram-satellite",
+            radius_meters=18,
+        )
+        telegram_roof_url = telegram_roof.roofImageUrl or decision.roofImageUrl
+        roof_image = solar_service.get_cached_image_for_url(telegram_roof_url)
+        await thoughts.show("Scanning with Featherless.ai")
         vision = await vision_service.analyze_roof_image(roof_image, business, decision)
-        image_url = _telegram_absolute_asset_url(decision.roofImageUrl)
+        image_url = _telegram_absolute_asset_url(telegram_roof_url)
         if image_url:
-            await _telegram_send_photo(chat_id, image_url, _telegram_text(lang, "advisor_roof_caption"))
+            caption = _telegram_text(lang, "advisor_roof_caption")
+            if telegram_roof.roofImageSource.value == "GOOGLE_SOLAR_DATA_LAYER":
+                caption = f"{caption}\nSatellite fallback: Google Solar RGB layer."
+            await _telegram_send_photo(chat_id, image_url, caption)
+        await thoughts.clear()
         await _telegram_send_message(chat_id, _telegram_format_solar_advisor_result(decision, vision, wish, lang))
         calendar_url = _telegram_google_calendar_url(decision.formattedAddress, wish, appointment_iso)
         if calendar_url:
@@ -1385,6 +1480,8 @@ async def _telegram_run_solar_advisor(
                 f"{_telegram_text(lang, 'advisor_calendar_ready')}\n{calendar_url}",
             )
     except Exception as exc:
+        await thoughts.clear()
+        await _telegram_stop_typing_task(typing_task)
         session["currentStep"] = "address"
         _save_telegram_session(chat_id, session)
         await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_failed"))
@@ -1393,6 +1490,7 @@ async def _telegram_run_solar_advisor(
     session.update({"mode": "solar_advisor", "currentStep": "done"})
     _save_telegram_session(chat_id, session)
     await _telegram_send_message(chat_id, _telegram_text(lang, "advisor_done"))
+    await _telegram_stop_typing_task(typing_task)
     return {"ok": True, "status": "solar_advisor_completed", "leadId": decision.leadId}
 
 
@@ -2069,6 +2167,23 @@ class _TelegramEphemeralThoughts:
         for message_id in self.message_ids:
             await _telegram_delete_message(self.chat_id, message_id)
         self.message_ids = []
+
+
+async def _telegram_keep_typing(chat_id: str) -> None:
+    try:
+        while True:
+            await _telegram_send_chat_action(chat_id, "typing")
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        return
+
+
+async def _telegram_stop_typing_task(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 
 async def _telegram_voice_control_step(
@@ -2930,6 +3045,11 @@ async def _telegram_handle_voice_message(
     session = _telegram_session(chat_id)
     lang = "en" if force_voice_control else _telegram_detect_language("", user or {}, session)
     session["lang"] = lang
+    if not force_voice_control and (
+        session.get("mode") == "language"
+        or (session.get("mode") in {None, "none"} and not session.get("languageConfirmed"))
+    ):
+        return await _telegram_start_language_selection(chat_id, session, lang, next_mode="solar_advisor")
     file_id = _telegram_voice_file_id(message)
     if not file_id:
         await _telegram_send_message(chat_id, _telegram_text(lang, "unsupported_message"))
@@ -3051,6 +3171,17 @@ async def _telegram_send_message(
     return await _telegram_api_request("sendMessage", payload, raise_for_missing_token=False)
 
 
+async def _telegram_send_chat_action(chat_id: str, action: str) -> dict[str, object]:
+    try:
+        return await _telegram_api_request(
+            "sendChatAction",
+            {"chat_id": chat_id, "action": action},
+            raise_for_missing_token=False,
+        )
+    except HTTPException:
+        return {"ok": False}
+
+
 async def _telegram_send_photo(
     chat_id: str,
     photo_url: str,
@@ -3141,7 +3272,7 @@ def _telegram_session(chat_id: str) -> dict[str, object]:
     session = sessions.get(chat_id, {})
     if not isinstance(session, dict):
         session = {}
-    session.setdefault("lang", "de")
+    session.setdefault("lang", "en")
     session.setdefault("mode", "none")
     session.setdefault("currentStep", "none")
     session.setdefault("data", {})
@@ -3202,7 +3333,7 @@ def _telegram_language_keyboard() -> dict[str, object]:
 
 def _telegram_normalize_lang(value: object) -> str:
     lang = str(value or "").lower().split("-")[0].split("_")[0]
-    return lang if lang in {"de", "en", "it", "es"} else "de"
+    return lang if lang in {"de", "en", "it", "es"} else "en"
 
 
 def _telegram_language_from_text(text: str) -> str | None:
@@ -3333,12 +3464,13 @@ def _telegram_detect_language(
         return profile_lang
     if session_lang in {"de", "en", "it", "es"}:
         return session_lang
-    return "de"
+    return "en"
 
 
 def _telegram_new_intake_session(lang: str) -> dict[str, object]:
     return {
         "lang": _telegram_normalize_lang(lang),
+        "languageConfirmed": True,
         "mode": "intake",
         "currentStep": "name",
         "data": {},
@@ -3346,14 +3478,24 @@ def _telegram_new_intake_session(lang: str) -> dict[str, object]:
     }
 
 
-def _telegram_language_selection_session(lang: str) -> dict[str, object]:
-    return {
+def _telegram_language_selection_session(
+    lang: str,
+    *,
+    next_mode: str = "intake",
+    initial_address: str | None = None,
+) -> dict[str, object]:
+    session: dict[str, object] = {
         "lang": _telegram_normalize_lang(lang),
+        "languageConfirmed": False,
         "mode": "language",
         "currentStep": "language",
+        "nextMode": next_mode,
         "data": {},
         "inputTypes": ["text", "voice"],
     }
+    if initial_address and initial_address.strip():
+        session["initialAddress"] = initial_address.strip()
+    return session
 
 
 def _telegram_resume_prompt(session: dict[str, object], lang: str) -> str:
@@ -3623,10 +3765,7 @@ def _dashboard_with_ingested_leads(summary: DashboardSummary) -> DashboardSummar
 
 def _lead_without_wrong_roof_fallback(lead: FinderLead) -> FinderLead:
     warning = (lead.vision.warning or "").lower()
-    if lead.roofImageUrl and (
-        "roadmap fallback image" in warning
-        or "satellite and hybrid map types are not available" in warning
-    ):
+    if lead.roofImageUrl and "roadmap fallback image" in warning:
         return lead.model_copy(update={"roofImageUrl": None})
     return lead
 

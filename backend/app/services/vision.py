@@ -91,6 +91,62 @@ class FeatherlessVisionService:
                     continue
         return vision_warning("Featherless vision request failed; Agent 2 decision used")
 
+    async def scan_roof_image_with_prompt(
+        self,
+        image: CachedImage | None,
+        prompt: str,
+    ) -> str | None:
+        if image is None or not prompt.strip():
+            return None
+        if not self.settings.featherless_api_keys:
+            return None
+
+        encoded_image = base64.b64encode(image.content).decode("ascii")
+        data_url = f"data:{image.media_type};base64,{encoded_image}"
+        payload = {
+            "model": self.settings.featherless_vision_model,
+            "temperature": 0.1,
+            "max_tokens": 500,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a precise solar roof image inspection assistant. "
+                        "Inspect the attached image against the requested edit prompt. "
+                        "Return concise implementation guidance for the image generation step."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                },
+            ],
+        }
+
+        timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for api_key in self.settings.featherless_api_keys:
+                try:
+                    response = await client.post(
+                        f"{self.settings.featherless_base_url.rstrip('/')}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    content = response.json()["choices"][0]["message"]["content"]
+                    text = str(content).strip()
+                    if text:
+                        return text[:1600]
+                except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+                    continue
+        return None
+
 
 def parse_featherless_vision_text(text: str) -> VisionAnalysis:
     parsed = _parse_json_text(text)
