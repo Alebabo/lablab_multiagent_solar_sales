@@ -20,7 +20,7 @@ class ManagerPlannerService:
     async def plan(self, request: ManagerCommandRequest) -> ManagerCommandPlan:
         if is_call_next_lead_command(request.command):
             return build_call_next_lead_plan(request.command)
-        if self.settings.featherless_api_key:
+        if self.settings.featherless_api_keys:
             try:
                 return await self._plan_with_featherless(request.command)
             except (
@@ -29,6 +29,7 @@ class ManagerPlannerService:
                 IndexError,
                 TypeError,
                 ValueError,
+                RuntimeError,
                 json.JSONDecodeError,
                 ValidationError,
             ):
@@ -59,15 +60,24 @@ class ManagerPlannerService:
         }
         timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
         async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{self.settings.featherless_base_url.rstrip('/')}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.settings.featherless_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            response.raise_for_status()
+            response = None
+            for api_key in self.settings.featherless_api_keys:
+                try:
+                    response = await client.post(
+                        f"{self.settings.featherless_base_url.rstrip('/')}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPError:
+                    response = None
+                    continue
+            if response is None:
+                raise RuntimeError("Featherless manager request failed")
         content = response.json()["choices"][0]["message"]["content"]
         parsed = _parse_json_object(str(content))
         return normalize_plan(command, parsed)

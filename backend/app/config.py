@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
     featherless_api_key: str | None = None
+    featherless_fallback_api_key: str | None = None
     featherless_base_url: str = "https://api.featherless.ai/v1"
     featherless_vision_model: str = "google/gemma-3-27b-it"
     featherless_manager_model: str = "google/gemma-3-27b-it"
@@ -34,6 +35,7 @@ class Settings(BaseSettings):
         "Would you be open to looking at a quick estimate online?"
     )
     speechmatics_api_key: str | None = None
+    speechmatics_fallback_api_key: str | None = None
     speechmatics_realtime_url: str = "wss://eu2.rt.speechmatics.com/v2/en"
     speechmatics_batch_url: str = "https://asr.api.speechmatics.com/v2/jobs/"
     speechmatics_sample_rate: int = 8000
@@ -85,6 +87,7 @@ class Settings(BaseSettings):
     google_maps_static_zoom: int = Field(default=18, ge=0, le=21)
     google_maps_static_size: str = "640x360"
     google_maps_static_scale: int = Field(default=2, ge=1, le=4)
+    google_maps_static_maptype: str = "roadmap"
     use_mock_places: bool = True
     finder_max_places_per_run: int = Field(default=6, ge=1, le=20)
     finder_candidate_concurrency: int = Field(default=3, ge=1, le=5)
@@ -109,6 +112,25 @@ class Settings(BaseSettings):
             or self.google_geocoding_api_key
             or self.google_solar_api_key
         )
+
+    @property
+    def featherless_api_keys(self) -> list[str]:
+        return _unique_nonempty([self.featherless_api_key, self.featherless_fallback_api_key])
+
+    @property
+    def speechmatics_api_keys(self) -> list[str]:
+        return _unique_nonempty([self.speechmatics_api_key, self.speechmatics_fallback_api_key])
+
+
+def _unique_nonempty(values: list[str | None]) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        key = str(value or "").strip()
+        if key and key not in seen:
+            keys.append(key)
+            seen.add(key)
+    return keys
 
 
 @lru_cache

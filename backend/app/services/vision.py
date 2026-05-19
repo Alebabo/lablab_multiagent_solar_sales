@@ -22,7 +22,7 @@ class FeatherlessVisionService:
     ) -> VisionAnalysis:
         if image is None:
             return vision_warning("Roof image unavailable; vision analysis skipped")
-        if not self.settings.featherless_api_key:
+        if not self.settings.featherless_api_keys:
             return vision_warning("Featherless API key missing; vision analysis skipped")
 
         encoded_image = base64.b64encode(image.content).decode("ascii")
@@ -64,30 +64,32 @@ class FeatherlessVisionService:
             ],
         }
 
-        try:
-            timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.post(
-                    f"{self.settings.featherless_base_url.rstrip('/')}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.settings.featherless_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                return parse_featherless_vision_text(str(content))
-        except (
-            httpx.HTTPError,
-            KeyError,
-            IndexError,
-            TypeError,
-            ValueError,
-            json.JSONDecodeError,
-            ValidationError,
-        ):
-            return vision_warning("Featherless vision request failed; Agent 2 decision used")
+        timeout = httpx.Timeout(self.settings.external_api_timeout_seconds)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for api_key in self.settings.featherless_api_keys:
+                try:
+                    response = await client.post(
+                        f"{self.settings.featherless_base_url.rstrip('/')}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    content = response.json()["choices"][0]["message"]["content"]
+                    return parse_featherless_vision_text(str(content))
+                except (
+                    httpx.HTTPError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                    ValueError,
+                    json.JSONDecodeError,
+                    ValidationError,
+                ):
+                    continue
+        return vision_warning("Featherless vision request failed; Agent 2 decision used")
 
 
 def parse_featherless_vision_text(text: str) -> VisionAnalysis:

@@ -208,7 +208,7 @@ async def health() -> HealthResponse:
         mockSolarEnabled=settings.use_mock_solar,
         mockPlacesEnabled=settings.use_mock_places,
         geminiConfigured=bool(settings.gemini_api_key),
-        featherlessConfigured=bool(settings.featherless_api_key),
+        featherlessConfigured=bool(settings.featherless_api_keys),
         agent1WebhookConfigured=bool(settings.agent1_webhook_url),
     )
 
@@ -1829,14 +1829,14 @@ async def _api_status_google_maps_static() -> dict[str, str]:
                 "zoom": 16,
                 "size": "120x80",
                 "scale": 1,
-                "maptype": "satellite",
+                "maptype": settings.google_maps_static_maptype,
                 "format": "png",
                 "key": settings.maps_static_api_key,
             },
         )
     content_type = response.headers.get("content-type", "")
     if response.is_success and content_type.startswith("image/"):
-        return _api_check("Google Maps Static", "OK", "Satellite image endpoint returns an image")
+        return _api_check("Google Maps Static", "OK", f"{settings.google_maps_static_maptype} image endpoint returns an image")
     return _api_check("Google Maps Static", "ERROR", _http_error_detail(response))
 
 
@@ -1876,37 +1876,47 @@ async def _api_status_gemini() -> dict[str, str]:
 
 
 async def _api_status_featherless() -> dict[str, str]:
-    if not settings.featherless_api_key:
+    if not settings.featherless_api_keys:
         return _api_check("Featherless", "MISSING", "FEATHERLESS_API_KEY is missing")
     timeout = httpx.Timeout(8.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(
-            f"{settings.featherless_base_url.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {settings.featherless_api_key}", "Content-Type": "application/json"},
-            json={
-                "model": settings.featherless_manager_model,
-                "temperature": 0,
-                "max_tokens": 8,
-                "messages": [{"role": "user", "content": "Reply with ok"}],
-            },
-        )
-    if response.status_code >= 400:
-        return _api_check("Featherless", "ERROR", _http_error_detail(response))
-    return _api_check("Featherless", "OK", f"Model reachable: {settings.featherless_manager_model}")
+        last_response: httpx.Response | None = None
+        for api_key in settings.featherless_api_keys:
+            response = await client.post(
+                f"{settings.featherless_base_url.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": settings.featherless_manager_model,
+                    "temperature": 0,
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "Reply with ok"}],
+                },
+            )
+            if response.status_code < 400:
+                return _api_check("Featherless", "OK", f"Model reachable: {settings.featherless_manager_model}")
+            last_response = response
+    if last_response is not None:
+        return _api_check("Featherless", "ERROR", _http_error_detail(last_response))
+    return _api_check("Featherless", "ERROR", "No Featherless key was accepted")
 
 
 async def _api_status_speechmatics() -> dict[str, str]:
-    if not settings.speechmatics_api_key:
+    if not settings.speechmatics_api_keys:
         return _api_check("Speechmatics", "MISSING", "SPEECHMATICS_API_KEY is missing")
     timeout = httpx.Timeout(6.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.get(
-            "https://asr.api.speechmatics.com/v2/jobs",
-            headers={"Authorization": f"Bearer {settings.speechmatics_api_key}"},
-        )
-    if response.status_code >= 400:
-        return _api_check("Speechmatics", "ERROR", _http_error_detail(response))
-    return _api_check("Speechmatics", "OK", "Batch API reachable")
+        last_response: httpx.Response | None = None
+        for api_key in settings.speechmatics_api_keys:
+            response = await client.get(
+                "https://asr.api.speechmatics.com/v2/jobs",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            if response.status_code < 400:
+                return _api_check("Speechmatics", "OK", "Batch API reachable")
+            last_response = response
+    if last_response is not None:
+        return _api_check("Speechmatics", "ERROR", _http_error_detail(last_response))
+    return _api_check("Speechmatics", "ERROR", "No Speechmatics key was accepted")
 
 
 async def _api_status_telegram(bot_token: str | None, name: str) -> dict[str, str]:
@@ -2926,7 +2936,7 @@ async def _telegram_handle_voice_message(
         return {"ok": True, "ignored": "voice_without_file"}
 
     await _telegram_send_message(chat_id, _telegram_text(lang, "voice_received"))
-    if not settings.speechmatics_api_key:
+    if not settings.speechmatics_api_keys:
         await _telegram_send_message(chat_id, _telegram_text(lang, "voice_not_configured"))
         _save_telegram_session(chat_id, session)
         return {"ok": True, "status": "voice_not_configured"}
@@ -2964,7 +2974,7 @@ async def _telegram_transcribe_voice(file_id: str, lang: str) -> str:
     bot_token = telegram_bot_token_context.get() or settings.telegram_bot_token
     if not bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
-    if not settings.speechmatics_api_key:
+    if not settings.speechmatics_api_keys:
         raise RuntimeError("SPEECHMATICS_API_KEY is not configured")
 
     file_payload = await _telegram_api_request("getFile", {"file_id": file_id})
@@ -2983,7 +2993,7 @@ async def _telegram_transcribe_voice(file_id: str, lang: str) -> str:
 
 
 async def _speechmatics_transcribe_bytes(audio: bytes, filename: str, lang: str) -> str:
-    if not settings.speechmatics_api_key:
+    if not settings.speechmatics_api_keys:
         raise RuntimeError("SPEECHMATICS_API_KEY is not configured")
     batch_url = settings.speechmatics_batch_url.rstrip("/")
     speechmatics_language = lang if lang in {"de", "en", "it", "es"} else "en"
@@ -2994,35 +3004,40 @@ async def _speechmatics_transcribe_bytes(audio: bytes, filename: str, lang: str)
             "operating_point": "enhanced",
         },
     }
-    headers = {"Authorization": f"Bearer {settings.speechmatics_api_key}"}
+    last_error = "Speechmatics transcript was not ready in time"
     async with httpx.AsyncClient(timeout=httpx.Timeout(45.0)) as client:
-        create_response = await client.post(
-            batch_url,
-            headers=headers,
-            data={"config": json.dumps(config)},
-            files={"data_file": (filename, audio, "application/octet-stream")},
-        )
-        if create_response.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Speechmatics job creation failed: {create_response.text[:300]}")
-        create_payload = create_response.json()
-        create_job = create_payload.get("job") if isinstance(create_payload.get("job"), dict) else {}
-        job_id = str(create_payload.get("id") or create_job.get("id") or "")
-        if not job_id:
-            raise RuntimeError("Speechmatics did not return a job id")
+        for api_key in settings.speechmatics_api_keys:
+            headers = {"Authorization": f"Bearer {api_key}"}
+            create_response = await client.post(
+                batch_url,
+                headers=headers,
+                data={"config": json.dumps(config)},
+                files={"data_file": (filename, audio, "application/octet-stream")},
+            )
+            if create_response.status_code >= 400:
+                last_error = f"Speechmatics job creation failed: {create_response.text[:300]}"
+                continue
+            create_payload = create_response.json()
+            create_job = create_payload.get("job") if isinstance(create_payload.get("job"), dict) else {}
+            job_id = str(create_payload.get("id") or create_job.get("id") or "")
+            if not job_id:
+                last_error = "Speechmatics did not return a job id"
+                continue
 
-        for _ in range(20):
-            await asyncio.sleep(1)
-            transcript_response = await client.get(f"{batch_url}/{job_id}/transcript?format=txt", headers=headers)
-            if transcript_response.status_code == 200 and transcript_response.text.strip():
-                return transcript_response.text.strip()
-            job_response = await client.get(f"{batch_url}/{job_id}", headers=headers)
-            if job_response.status_code < 400:
-                job_payload = job_response.json()
-                job = job_payload.get("job") if isinstance(job_payload.get("job"), dict) else job_payload
-                status = str(job.get("status") or "").lower() if isinstance(job, dict) else ""
-                if status in {"rejected", "failed"}:
-                    raise RuntimeError(f"Speechmatics job failed with status {status}")
-    raise RuntimeError("Speechmatics transcript was not ready in time")
+            for _ in range(20):
+                await asyncio.sleep(1)
+                transcript_response = await client.get(f"{batch_url}/{job_id}/transcript?format=txt", headers=headers)
+                if transcript_response.status_code == 200 and transcript_response.text.strip():
+                    return transcript_response.text.strip()
+                job_response = await client.get(f"{batch_url}/{job_id}", headers=headers)
+                if job_response.status_code < 400:
+                    job_payload = job_response.json()
+                    job = job_payload.get("job") if isinstance(job_payload.get("job"), dict) else job_payload
+                    status = str(job.get("status") or "").lower() if isinstance(job, dict) else ""
+                    if status in {"rejected", "failed"}:
+                        last_error = f"Speechmatics job failed with status {status}"
+                        break
+    raise RuntimeError(last_error)
 
 
 async def _telegram_send_message(
@@ -4413,17 +4428,26 @@ def _build_call_agent_simulation(lead: CallAgentLeadInput) -> CallAgentSimulatio
 
 
 async def _open_speechmatics_ws(preferred_language: str = "en"):
-    if not settings.speechmatics_api_key:
+    if not settings.speechmatics_api_keys:
         raise RuntimeError("SPEECHMATICS_API_KEY is not configured")
 
     speechmatics_language = "de" if preferred_language == "de" else "en"
     realtime_url = settings.speechmatics_realtime_url
     if speechmatics_language == "de":
         realtime_url = realtime_url.replace("/v2/en", "/v2/de")
-    websocket = await websockets.connect(
-        realtime_url,
-        additional_headers={"Authorization": f"Bearer {settings.speechmatics_api_key}"},
-    )
+    websocket = None
+    last_error: Exception | None = None
+    for api_key in settings.speechmatics_api_keys:
+        try:
+            websocket = await websockets.connect(
+                realtime_url,
+                additional_headers={"Authorization": f"Bearer {api_key}"},
+            )
+            break
+        except Exception as exc:
+            last_error = exc
+    if websocket is None:
+        raise RuntimeError("Speechmatics realtime connection failed") from last_error
     await websocket.send(
         json.dumps(
             {
